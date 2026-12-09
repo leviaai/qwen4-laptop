@@ -88,8 +88,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 base="https://github.com/$REPO/releases/download/$VERSION"
 got=1
-for a in "${ASSETS[@]}"; do curl -fsSL --retry 3 -o "$tmp/$a" "$base/$a" || { got=0; break; }; done
+for a in "${ASSETS[@]}"; do curl -fsSL --retry 3 -o "$tmp/$a" "$base/$a" 2>/dev/null || { got=0; break; }; done
 if [ $got = 0 ] && command -v gh >/dev/null; then
+  echo "  not public (private repo?): trying the GitHub CLI login"
   # private repo: gh uses the user's GitHub login
   pats=(); for a in "${ASSETS[@]}"; do pats+=(-p "$a"); done
   gh release download "$VERSION" -R "$REPO" -D "$tmp" --clobber "${pats[@]}" 2>/dev/null && got=1
