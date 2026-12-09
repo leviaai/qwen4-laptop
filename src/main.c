@@ -9,6 +9,7 @@
 // Developer options: --tokens FILE.i32 (raw token ids), --dump DIR (intermediate tensors of the prompt),
 //                    --out-tokens FILE (write generated ids), --mmap, --scalar
 #include <math.h>
+#include <sys/resource.h>
 #include "common.h"
 #include "cpu.h"
 #include "experts.h"
@@ -21,7 +22,7 @@
 
 typedef struct {
     const char *cmd, *model_dir, *prompt, *prompt_file, *tokens_file, *dump_dir, *out_tokens, *system, *effort, *teacher, *kld_base;
-    int n_gen, threads, ctx, raw, force_mmap, scalar, verbose, batch, no_stream, kld_chunks, bos;
+    int n_gen, threads, ctx, raw, force_mmap, scalar, verbose, batch, no_stream, kld_chunks, bos, no_prefetch;
     size_t ram_budget;
     double io_limit;
     qw_sampler_params sp;
@@ -48,9 +49,10 @@ static void usage(void) {
         "  --effort E        reasoning effort: off (default), low, high, xhigh\n"
         "  --system TEXT     system message\n"
         "  --raw             no chat template: the prompt is sent as is\n"
-        "  -t N              threads (default: all cores)\n"
+        "  -t N              threads (default: one per physical core)\n"
         "  --ram-budget SIZE cap all RAM the engine allocates (e.g. 8G); experts beyond it stream from the SSD\n"
         "  --io-limit RATE   cap SSD read speed (e.g. 500M) to simulate slower disks\n"
+        "  --no-prefetch     do not read the next layer's predicted experts early\n"
         "  --ctx N           context length (default 8192, max 32768)\n");
     exit(1);
 }
@@ -100,6 +102,7 @@ static void parse(opts *o, int argc, char **argv) {
         else if (!strcmp(a, "--chunks")) o->kld_chunks = atoi(NEXT());
         else if (!strcmp(a, "--bos")) o->bos = atoi(NEXT());
         else if (!strcmp(a, "--mmap")) o->force_mmap = 1;
+        else if (!strcmp(a, "--no-prefetch")) o->no_prefetch = 1;
         else if (!strcmp(a, "--scalar")) o->scalar = 1;
         else if (!strcmp(a, "--batch")) o->batch = atoi(NEXT());
         else if (!strcmp(a, "--no-stream")) o->no_stream = 1;
@@ -180,7 +183,7 @@ static void engine_open(engine *e, const opts *o) {
     double t0 = qw_time();
     if (o->ram_budget) qw_set_ram_budget(o->ram_budget);
     if (qw_model_load(&e->m, dir)) exit(1);
-    const int nth = o->threads > 0 ? o->threads : qw_cpu_count();
+    const int nth = o->threads > 0 ? o->threads : qw_cpu_physical_count();
     qw_pool_init(nth);
 
     char path[1200];
@@ -212,6 +215,7 @@ static void engine_open(engine *e, const opts *o) {
     }
     e->m.experts = qw_experts_open(&e->m, xp);
     e->m.ngram = qw_ngram_open(&e->m, np);
+    qw_ctx_set_prefetch(e->ctx, xp.direct && !o->no_prefetch);
     if (o->verbose)
         fprintf(stderr, "qwen4: loaded in %.1fs, kernels %s, %d threads, experts %s (%d cache slots), RAM allocated %.2f GB + backbone %.2f GB\n",
                 qw_time() - t0, qw_k.name, nth, xp.direct ? "direct" : "mmap", qw_experts_get_stats(e->m.experts).slots,
@@ -307,10 +311,10 @@ static int32_t *build_prompt(engine *e, const opts *o, const char *text, int *n_
 static void print_stats(engine *e, int n_prompt, double t_prompt, int n_gen, double t_gen) {
     qw_experts_stats xs = qw_experts_get_stats(e->m.experts);
     qw_ngram_stats ns = qw_ngram_get_stats(e->m.ngram);
-    fprintf(stderr, "\n[prompt %d tok %.2fs = %.1f tok/s | gen %d tok %.2fs = %.2f tok/s | expert hit %.1f%% read %.2f GB wait %.2fs | ngram %.1f ms/tok | peak RSS %.2f GB]\n",
+    fprintf(stderr, "\n[prompt %d tok %.2fs = %.1f tok/s | gen %d tok %.2fs = %.2f tok/s | expert hit %.1f%% read %.2f GB wait %.2fs prefetch used %llu/%llu | ngram %.1f ms/tok | peak RSS %.2f GB]\n",
             n_prompt, t_prompt, n_prompt / QW_MAX(t_prompt, 1e-9), n_gen, t_gen, n_gen / QW_MAX(t_gen, 1e-9),
             100.0 * xs.hits / QW_MAX(1, xs.hits + xs.misses), xs.bytes_read / 1e9, xs.wait_s,
-            1000.0 * ns.time_s / QW_MAX(1, ns.lookups / 16), qw_peak_rss() / 1e9);
+            (unsigned long long) xs.prefetch_used, (unsigned long long) xs.prefetch_issued, 1000.0 * ns.time_s / QW_MAX(1, ns.lookups / 16), qw_peak_rss() / 1e9);
 }
 
 static int cmd_run(const opts *o) {
@@ -364,6 +368,9 @@ static int cmd_run(const opts *o) {
     }
     int32_t *gen = malloc(sizeof(int32_t) * (size_t) (o->n_gen + 1));
     int ng = 0;
+    qw_prof_reset();
+    struct rusage ru0, ru1;
+    getrusage(RUSAGE_SELF, &ru0);
     t0 = qw_time();
     for (int i = 0; i < o->n_gen; i++) {
         int32_t t = qw_sampler_sample(smp, e.logits);
@@ -376,7 +383,15 @@ static int cmd_run(const opts *o) {
     double t_gen = qw_time() - t0;
     if (!o->no_stream) printf("\n");
     if (o->out_tokens) { FILE *f = fopen(o->out_tokens, "wb"); fwrite(gen, 4, (size_t) ng, f); fclose(f); }
-    if (o->verbose) print_stats(&e, n, t_prompt, ng, t_gen);
+    getrusage(RUSAGE_SELF, &ru1);
+    if (o->verbose) {
+        print_stats(&e, n, t_prompt, ng, t_gen);
+        qw_prof_print(stderr, ng);
+        const double cpu = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) + 1e-6 * (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) +
+                           (ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) + 1e-6 * (ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec);
+        fprintf(stderr, "generation CPU time %.1fs over %.1fs wall with %d threads = %.0f%% busy (spin-waiting counts as busy)\n",
+                cpu, t_gen, qw_pool_size(), 100 * cpu / (t_gen * qw_pool_size()));
+    }
     qw_sampler_free(smp);
     free(gen);
     free(toks);
@@ -488,9 +503,10 @@ static int cmd_bench(const opts *o_in) {
     }
     double tg = qw_time() - t0;
     qw_experts_stats xs = qw_experts_get_stats(e.m.experts);
-    printf("prompt_tokens=%d prompt_tps=%.2f gen_tokens=%d gen_tps=%.2f ttft_s=%.3f peak_rss_gb=%.2f expert_hit=%.3f ssd_mb_per_tok=%.1f\n",
+    printf("prompt_tokens=%d prompt_tps=%.2f gen_tokens=%d gen_tps=%.2f ttft_s=%.3f peak_rss_gb=%.2f expert_hit=%.3f ssd_mb_per_tok=%.1f prefetch_useful=%.3f\n",
            n_prompt, n_prompt / tp, n_gen, n_gen / tg, tp + tf, qw_peak_rss() / 1e9,
-           (double) xs.hits / QW_MAX(1, xs.hits + xs.misses), xs.bytes_read / 1e6 / n_gen);
+           (double) xs.hits / QW_MAX(1, xs.hits + xs.misses), xs.bytes_read / 1e6 / n_gen,
+           (double) xs.prefetch_used / QW_MAX(1, xs.prefetch_issued));
     free(text); free(toks);
     engine_close(&e);
     return 0;

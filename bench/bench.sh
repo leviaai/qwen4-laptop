@@ -19,7 +19,7 @@ GGUF=${GGUF:-$HOME/models/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}
 LLAMA=${LLAMA:-$HOME/llama.cpp/build/bin}
 THREADS=${THREADS:-$(nproc)}
 MACHINE=${MACHINE:-$(hostname)}
-DISK=${DISK:-$(lsblk -dno MODEL "$(df --output=source "$PACKED" | tail -1 | sed 's/p\?[0-9]*$//')" 2>/dev/null | head -1 | xargs || echo unknown)}
+DISK=${DISK:-$(findmnt -no SOURCE -T "$PACKED" 2>/dev/null | head -1 | tr -d "\n" || echo unknown)}
 CPU=$(lscpu | sed -n 's/^Model name:\s*//p' | head -1)
 COMMIT=$(git rev-parse --short HEAD)$(git diff --quiet || echo -dirty)
 OUT=bench/results.csv
@@ -27,7 +27,7 @@ PIN=(); [ -n "${CPUSET:-}" ] && PIN=(taskset -c "$CPUSET")
 HDR="date,commit,machine,cpu,threads,ram_cap,io_limit,disk,engine,prompt_tps,gen_tps,ttft_s,peak_rss_gb,ssd_mb_per_tok,expert_hit,mtp_accept,sustained_tps,notes"
 [ -f "$OUT" ] || echo "$HDR" > "$OUT"
 
-row() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ),$COMMIT,$MACHINE,\"$CPU\",$THREADS,$1,${IO_LIMIT:-none},\"$DISK\",$2,$3" | tee -a "$OUT"; }
+row() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ),$COMMIT,$MACHINE,\"$CPU\",$THREADS,$1,${IO_LIMIT:-none},\"$DISK\",$2" | tee -a "$OUT"; }
 
 if [ "$WHAT" = engine ] || [ "$WHAT" = both ]; then
   make -s qwen4
@@ -37,7 +37,7 @@ if [ "$WHAT" = engine ] || [ "$WHAT" = both ]; then
     [ -n "${IO_LIMIT:-}" ] && args+=(--io-limit "$IO_LIMIT")
     r=$("${PIN[@]}" ./qwen4 bench "${args[@]}" | tail -1)
     get() { echo "$r" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
-    row "$cap" "qwen4,$(get prompt_tps),$(get gen_tps),$(get ttft_s),$(get peak_rss_gb),$(get ssd_mb_per_tok),$(get expert_hit),,,"
+    row "$cap" "qwen4,$(get prompt_tps),$(get gen_tps),$(get ttft_s),$(get peak_rss_gb),$(get ssd_mb_per_tok),$(get expert_hit),,,prefetch_useful=$(get prefetch_useful)${NOTE:+ $NOTE}"
   done
 fi
 

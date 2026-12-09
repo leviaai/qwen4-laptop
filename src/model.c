@@ -61,6 +61,7 @@ struct qw_ctx {
     qw_route_fn route_tap;
     void *route_ud;
     qw_stats st;
+    int prefetch;                 // predict and start reading the next layer's experts
 };
 
 static size_t max_qrow;   // bytes of the largest quantized activation row
@@ -93,6 +94,25 @@ static void rope(float *v, int n_rot, int pos, float base) {
         theta *= theta_scale;
     }
 }
+
+// ---------------------------------------------------------------- profiling (qwen4 -v)
+// Wall time per section, accumulated over the whole run. Sections nest (moe contains moe.*).
+enum { P_PLE, P_HCMIX, P_HCCOMB, P_DN, P_DN_IN, P_DN_CONV, P_DN_CORE, P_DN_OUT, P_QSA, P_MOE, P_MOE_ROUTE, P_MOE_SHEXP,
+       P_MOE_GU, P_MOE_ACT, P_MOE_DOWN, P_MOE_SUM, P_HEAD, P_QUANT, P_NPROF };
+static const char *prof_name[P_NPROF] = { "ple (n-gram)", "hc mixer", "hc combine", "deltanet", "  dn in-proj", "  dn conv+norm",
+    "  dn recurrence", "  dn gate+out-proj", "sparse attention", "moe", "  router", "  shared expert", "  experts gate/up",
+    "  swiglu+quant", "  experts down", "  weighted sum", "head (logits)", "act quantize (all matmuls)" };
+static double prof_t[P_NPROF];
+#define PROF(i, stmt) do { const double _t0 = qw_time(); stmt; prof_t[i] += qw_time() - _t0; } while (0)
+
+void qw_prof_print(FILE *f, int tokens) {
+    double total = 0;
+    for (int i = 0; i < P_NPROF; i++) if (prof_name[i][0] != ' ' && i != P_QUANT) total += prof_t[i];
+    fprintf(f, "profile (%d tokens, %.3f s):\n", tokens, total);
+    for (int i = 0; i < P_NPROF; i++)
+        fprintf(f, "  %-28s %8.2f ms/token  %5.1f%%\n", prof_name[i], 1000 * prof_t[i] / QW_MAX(tokens, 1), 100 * prof_t[i] / QW_MAX(total, 1e-9));
+}
+void qw_prof_reset(void) { memset(prof_t, 0, sizeof prof_t); }
 
 // ---------------------------------------------------------------- matmul
 
@@ -128,8 +148,7 @@ void qw_matmul(const qw_mat *W, const float *X, int T, int ldx, float *Y, int ld
     const size_t qrow = qw_row_bytes(vt, W->cols);
     uint8_t *xq = scratch;
     q_job qj = { vt, X, ldx, xq, qrow, W->cols };
-    if (T > 4) qw_pool_run(q_task, &qj, T);
-    else for (int t = 0; t < T; t++) q_task(&qj, t, 0);
+    PROF(P_QUANT, if (T > 4) qw_pool_run(q_task, &qj, T); else for (int t = 0; t < T; t++) q_task(&qj, t, 0));
     const int nth = qw_pool_size();
     int chunk = (W->rows + nth * 4 - 1) / (nth * 4);
     if (chunk < 4) chunk = 4;
@@ -219,6 +238,7 @@ void qw_ctx_reset(qw_ctx *c) {
 
 int qw_ctx_pos(const qw_ctx *c) { return c->pos; }
 void qw_ctx_set_tap(qw_ctx *c, qw_tap_fn fn, void *ud) { c->tap = fn; c->tap_ud = ud; }
+void qw_ctx_set_prefetch(qw_ctx *c, int on) { c->prefetch = on; }
 void qw_ctx_set_route_tap(qw_ctx *c, qw_route_fn fn, void *ud) { c->route_tap = fn; c->route_ud = ud; }
 qw_stats *qw_ctx_stats(qw_ctx *c) { return &c->st; }
 
@@ -378,7 +398,7 @@ static void deltanet(qw_ctx *c, int il, int T, const float *x, float *o) {
     const int conv_ch = 2 * NK * S + h->ssm_inner, KC = h->ssm_conv;
     const int ldz = conv_ch + h->ssm_inner;
     float *qkvz = c->big;                 // [T][conv_ch + inner]
-    MATMUL(L->qkv_gate, x, T, E, qkvz, ldz);
+    PROF(P_DN_IN, MATMUL(L->qkv_gate, x, T, E, qkvz, ldz));
     float *ba = c->small;                 // [T][2*NV]
     MATMUL(L->beta_alpha, x, T, E, ba, 2 * NV);
 
@@ -426,7 +446,7 @@ static void deltanet(qw_ctx *c, int il, int T, const float *x, float *o) {
     TAP("beta_sigmoid", il, beta, NV, T);
     float *core = c->g;                    // [T][NV*S]
     dn_job j = { c, il, T, qkv, beta, gexp, core };
-    qw_pool_run(dn_head_task, &j, NV);
+    PROF(P_DN_CORE, qw_pool_run(dn_head_task, &j, NV));
     c->st.t_deltanet += qw_time() - t0;
     TAP("attn_output", il, core, NV * S, T);
 
@@ -439,7 +459,7 @@ static void deltanet(qw_ctx *c, int il, int T, const float *x, float *o) {
             for (int i = 0; i < S; i++) oh[i] *= sigmoidf(z[i]);
         }
     TAP("final_output", il, core, NV * S, T);
-    MATMUL(L->ssm_out, core, T, NV * S, o, E);
+    PROF(P_DN_OUT, MATMUL(L->ssm_out, core, T, NV * S, o, E));
     TAP("linear_attn_out", il, o, E, T);
 }
 
@@ -631,6 +651,8 @@ typedef struct {
     int chunk;
     int phase;                    // 0 gate/up, 1 down
     size_t hq_row;                // quantized h row bytes
+    int list[64 * 8];             // assignments computed in this wave
+    int n_list;
 } moe_job;
 
 static void moe_task(void *ctx, int task, int thread) {
@@ -641,7 +663,7 @@ static void moe_task(void *ctx, int task, int thread) {
     const int U = h->n_expert_used, F = h->n_ff_exp, E = h->n_embd;
     const int rows = j->phase == 0 ? F : E;
     const int n_chunks = (rows + j->chunk - 1) / j->chunk;
-    const int a = task / n_chunks, ck = task % n_chunks;
+    const int a = j->list[task / n_chunks], ck = task % n_chunks;
     const int r0 = ck * j->chunk, r1 = QW_MIN(rows, r0 + j->chunk);
     const uint8_t *blob = j->blob[a];
     const int t = a / U;
@@ -694,16 +716,41 @@ static void route(qw_ctx *c, int il, int T, const float *x) {
     }
 }
 
+// Predict layer il's experts from the previous layer's FFN input (its router applied early) and start
+// reading them. A wrong guess costs one wasted read; the real choices are still requested on demand.
+static void prefetch_next(qw_ctx *c, int il, int T, const float *x) {
+    const qw_hparams *h = &c->m->hp;
+    const qw_layer *L = &c->m->layers[il];
+    const int NE = h->n_expert, U = h->n_expert_used, E = h->n_embd;
+    float *logits = c->small + (size_t) T * NE;   // past route()'s logits
+    if ((size_t) 2 * T * NE > (size_t) c->p.max_batch * 512) T = c->p.max_batch * 512 / (2 * NE);
+    MATMUL(L->router, x, T, E, logits, NE);
+    int ids[64 * 8], n = 0;
+    for (int t = 0; t < T; t++) {
+        float *l = logits + (size_t) t * NE;
+        for (int k = 0; k < U; k++) {
+            int best = 0;
+            for (int e = 1; e < NE; e++) if (l[e] > l[best]) best = e;
+            l[best] = -INFINITY;
+            int dup = 0;
+            for (int q = 0; q < n; q++) dup |= ids[q] == best;
+            if (!dup) ids[n++] = best;
+        }
+    }
+    qw_experts_prefetch(c->m->experts, il, ids, n);
+}
+
 static void moe(qw_ctx *c, int il, int T, const float *x, float *o) {
     const qw_hparams *h = &c->m->hp;
     const qw_layer *L = &c->m->layers[il];
     const int U = h->n_expert_used, F = h->n_ff_exp, E = h->n_embd;
-    route(c, il, T, x);
+    PROF(P_MOE_ROUTE, route(c, il, T, x));
     if (c->route_tap) c->route_tap(c->route_ud, il, c->moe_ids, c->moe_w, U, T);
 
     double t0 = qw_time();
     // ask for all experts of all tokens at once (one I/O per missing blob)
     qw_experts_request(c->m->experts, il, c->moe_ids, T * U);
+    if (c->prefetch && il + 1 < h->n_layer) prefetch_next(c, il + 1, T, x);
 
     // shared expert while the routed ones load
     float *sh_g = c->big, *sh_u = c->big + (size_t) T * h->n_ff_shexp;
@@ -724,9 +771,6 @@ static void moe(qw_ctx *c, int il, int T, const float *x, float *o) {
     memset(j, 0, sizeof *j);
     j->c = c; j->il = il; j->n_assign = T * U;
     QW_ASSERT(j->n_assign <= 64 * 8);
-    const double tw = qw_time();
-    for (int a = 0; a < j->n_assign; a++) j->blob[a] = qw_experts_get(c->m->experts, il, c->moe_ids[a]);
-    c->st.t_experts_wait += qw_time() - tw;
 
     // quantize token inputs for gate/up (all expert gate/up types take Q8_K)
     const int vt = qw_vec_dot_type(L->ex_gate.type);
@@ -734,23 +778,44 @@ static void moe(qw_ctx *c, int il, int T, const float *x, float *o) {
     j->qrow = qw_row_bytes(vt, E);
     for (int t = 0; t < T; t++) qw_quantize_act(vt, x + (size_t) t * E, c->qscratch + (size_t) t * j->qrow, E);
     j->xq = c->qscratch;
-    const int nth = qw_pool_size();
-    j->phase = 0;
-    j->chunk = QW_MAX(16, F * j->n_assign / (nth * 4) + 1);
-    j->chunk = QW_MIN(j->chunk, F);
-    qw_pool_run(moe_task, j, j->n_assign * ((F + j->chunk - 1) / j->chunk));
     const int vd = qw_vec_dot_type(L->ex_down.type);
     j->hq_row = qw_row_bytes(vd, F);
-    for (int a = 0; a < j->n_assign; a++) {
-        float *g = c->moe_g + (size_t) a * F;
-        qw_vec_swiglu(F, g, g, c->moe_h + (size_t) a * F);
-        qw_quantize_act(vd, g, c->moe_q + (size_t) a * j->hq_row, F);
+    const int nth = qw_pool_size();
+
+    // Compute in waves: every expert already in RAM runs at once; then whatever has arrived from the
+    // SSD in the meantime, waiting only when nothing is ready. With mmap'd experts this is one wave.
+    uint8_t done[64 * 8] = { 0 };
+    int remaining = j->n_assign;
+    while (remaining) {
+        j->n_list = 0;
+        for (int a = 0; a < j->n_assign; a++) {
+            if (done[a]) continue;
+            const uint8_t *b = qw_experts_try(c->m->experts, il, c->moe_ids[a]);
+            if (b) { j->blob[a] = b; j->list[j->n_list++] = a; }
+        }
+        if (!j->n_list) {
+            const double tw = qw_time();
+            for (int a = 0; a < j->n_assign; a++)
+                if (!done[a]) { j->blob[a] = qw_experts_get(c->m->experts, il, c->moe_ids[a]); j->list[j->n_list++] = a; break; }
+            c->st.t_experts_wait += qw_time() - tw;
+        }
+        const int n = j->n_list;
+        j->phase = 0;
+        j->chunk = QW_MIN(F, QW_MAX(16, F * n / (nth * 4) + 1));
+        PROF(P_MOE_GU, qw_pool_run(moe_task, j, n * ((F + j->chunk - 1) / j->chunk)));
+        for (int i = 0; i < n; i++) {
+            const int a = j->list[i];
+            float *g = c->moe_g + (size_t) a * F;
+            qw_vec_swiglu(F, g, g, c->moe_h + (size_t) a * F);
+            qw_quantize_act(vd, g, c->moe_q + (size_t) a * j->hq_row, F);
+        }
+        j->phase = 1;
+        j->chunk = QW_MIN(E, QW_MAX(32, E * n / (nth * 4) + 1));
+        PROF(P_MOE_DOWN, qw_pool_run(moe_task, j, n * ((E + j->chunk - 1) / j->chunk)));
+        for (int i = 0; i < n; i++) done[j->list[i]] = 1;
+        remaining -= n;
     }
     TAP("ffn_moe_swiglu", il, c->moe_g, F * U, T);
-    j->phase = 1;
-    j->chunk = QW_MAX(32, E * j->n_assign / (nth * 4) + 1);
-    j->chunk = QW_MIN(j->chunk, E);
-    qw_pool_run(moe_task, j, j->n_assign * ((E + j->chunk - 1) / j->chunk));
     qw_experts_release(c->m->experts, il);
     TAP("ffn_moe_down", il, c->moe_out, E * U, T);
 
@@ -792,21 +857,21 @@ int qw_forward(qw_ctx *c, const int32_t *tokens, int T, float *logits, const uin
     float inject[64 * 4];
     for (int il = 0; il < h->n_layer; il++) {
         const qw_layer *L = &m->layers[il];
-        if (il == h->ple_layer) ple(c, il, T);
-        hc_mix(c, T, L->hc_attn_norm, &L->hc_attn_down, &L->hc_attn_up, c->x, inject);
+        if (il == h->ple_layer) PROF(P_PLE, ple(c, il, T));
+        PROF(P_HCMIX, hc_mix(c, T, L->hc_attn_norm, &L->hc_attn_down, &L->hc_attn_up, c->x, inject));
         TAP("hc_mixed", il, c->x, E, T);
-        if (h->recurrent[il]) deltanet(c, il, T, c->x, c->o);
-        else qsa(c, il, T, c->x, c->o);
-        hc_combine(c, T, c->o, inject);
-        hc_mix(c, T, L->hc_ffn_norm, &L->hc_ffn_down, &L->hc_ffn_up, c->x, inject);
+        if (h->recurrent[il]) PROF(P_DN, deltanet(c, il, T, c->x, c->o));
+        else PROF(P_QSA, qsa(c, il, T, c->x, c->o));
+        PROF(P_HCCOMB, hc_combine(c, T, c->o, inject));
+        PROF(P_HCMIX, hc_mix(c, T, L->hc_ffn_norm, &L->hc_ffn_down, &L->hc_ffn_up, c->x, inject));
         TAP("hc_mixed", il, c->x, E, T);
-        moe(c, il, T, c->x, c->o);
+        PROF(P_MOE, moe(c, il, T, c->x, c->o));
         TAP("ffn_out", il, c->o, E, T);
-        hc_combine(c, T, c->o, inject);
+        PROF(P_HCCOMB, hc_combine(c, T, c->o, inject));
         TAP("l_last", il, c->R, H, T);
     }
     // head: final mixer (no inject) is the output norm
-    hc_mix(c, T, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, c->x, NULL);
+    PROF(P_HEAD, hc_mix(c, T, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, c->x, NULL));
     TAP("result_norm", -1, c->x, E, T);
     if (logits) {
         int n_out = 0;
@@ -816,7 +881,7 @@ int qw_forward(qw_ctx *c, const int32_t *tokens, int T, float *logits, const uin
             if (n_out != t) memcpy(c->x + (size_t) n_out * E, c->x + (size_t) t * E, sizeof(float) * (size_t) E);
             n_out++;
         }
-        qw_matmul(&m->output, c->x, n_out, E, logits, h->n_vocab, c->qscratch);
+        PROF(P_HEAD, qw_matmul(&m->output, c->x, n_out, E, logits, h->n_vocab, c->qscratch));
         TAP("result_output", -1, logits, h->n_vocab, n_out);
     }
     c->pos += T;

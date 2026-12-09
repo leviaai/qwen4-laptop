@@ -25,21 +25,23 @@ void qw_set_ram_budget(size_t b) { g_budget = b; }
 size_t qw_ram_budget(void) { return g_budget; }
 size_t qw_allocated_bytes(void) { return atomic_load(&g_allocated); }
 
+#define QW_ALLOC_ALIGN 4096
+
 void *qw_alloc(size_t n) {
     size_t now = atomic_fetch_add(&g_allocated, n) + n;
     if (g_budget && now > g_budget)
         QW_DIE("RAM budget exceeded: need %.2f GB, budget %.2f GB", now / 1e9, g_budget / 1e9);
     void *p = NULL;
-    // header keeps the size so qw_free can uncount it
-    if (posix_memalign(&p, 64, n + 64)) QW_DIE("out of memory allocating %zu bytes", n);
-    memset(p, 0, n + 64);
+    // 4 KB aligned so any buffer can take O_DIRECT reads; the header page keeps the size for qw_free
+    if (posix_memalign(&p, QW_ALLOC_ALIGN, n + QW_ALLOC_ALIGN)) QW_DIE("out of memory allocating %zu bytes", n);
+    memset(p, 0, n + QW_ALLOC_ALIGN);
     *(size_t *) p = n;
-    return (char *) p + 64;
+    return (char *) p + QW_ALLOC_ALIGN;
 }
 
 void qw_free(void *p) {
     if (!p) return;
-    char *base = (char *) p - 64;
+    char *base = (char *) p - QW_ALLOC_ALIGN;
     atomic_fetch_sub(&g_allocated, *(size_t *) base);
     free(base);
 }
@@ -130,6 +132,34 @@ int qw_cpu_count(void) {
     cpu_set_t set;
     if (sched_getaffinity(0, sizeof set, &set) == 0) return CPU_COUNT(&set);
     return (int) sysconf(_SC_NPROCESSORS_ONLN);
+}
+
+// physical cores among the CPUs this process may use: SMT siblings share execution units and
+// memory bandwidth, and the spin-waiting worker pool slows down badly when two workers share a core
+int qw_cpu_physical_count(void) {
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set)) return qw_cpu_count();
+    int seen[CPU_SETSIZE] = { 0 }, n = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (!CPU_ISSET(cpu, &set) || seen[cpu]) continue;
+        n++;
+        char path[128], buf[256];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(buf, sizeof buf, f)) {
+            // formats: "3,19" or "3-4"
+            char *p = buf;
+            while (*p) {
+                int a = (int) strtol(p, &p, 10), b = a;
+                if (*p == '-') b = (int) strtol(p + 1, &p, 10);
+                for (int k = a; k <= b && k < CPU_SETSIZE; k++) seen[k] = 1;
+                if (*p == ',') p++; else break;
+            }
+        }
+        fclose(f);
+    }
+    return n > 0 ? n : qw_cpu_count();
 }
 
 // ---------------------------------------------------------------- threads

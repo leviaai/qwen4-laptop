@@ -42,6 +42,7 @@ qw_cond *qw_cond_new(void);
 void qw_cond_wait(qw_cond *c, qw_mutex *m);
 void qw_cond_broadcast(qw_cond *c);
 
-int qw_cpu_count(void);
+int qw_cpu_count(void);            // logical CPUs in the affinity mask
+int qw_cpu_physical_count(void);   // physical cores in the affinity mask (default thread count)
 
 #endif

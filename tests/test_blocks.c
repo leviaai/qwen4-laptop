@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
     qw_cpu_init_kernels(getenv("QW_SCALAR") != NULL);
     qw_model m;
     if (qw_model_load(&m, argv[1])) return 1;
-    qw_pool_init(qw_cpu_count());
+    qw_pool_init(qw_cpu_physical_count());
     qw_experts_params xp = { 0, 0, 2, 1, 0 };
     qw_ngram_params np = { 0, 0 };
     m.experts = qw_experts_open(&m, xp);

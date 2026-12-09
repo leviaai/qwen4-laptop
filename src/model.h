@@ -112,6 +112,8 @@ int qw_forward(qw_ctx *c, const int32_t *tokens, int n, float *logits, const uin
 // debug taps: when set, the forward pass calls this with named intermediate tensors
 typedef void (*qw_tap_fn)(void *ud, const char *name, int layer, const float *data, int n_per_token, int n_tokens);
 void qw_ctx_set_tap(qw_ctx *c, qw_tap_fn fn, void *ud);
+// start reading the next layer's likely experts early (useful only when experts stream from the SSD)
+void qw_ctx_set_prefetch(qw_ctx *c, int on);
 // MoE routing tap: top-k expert ids per token
 typedef void (*qw_route_fn)(void *ud, int layer, const int32_t *ids, const float *w, int k, int n_tokens);
 void qw_ctx_set_route_tap(qw_ctx *c, qw_route_fn fn, void *ud);
@@ -126,6 +128,9 @@ typedef struct {
     uint64_t tokens;
 } qw_stats;
 qw_stats *qw_ctx_stats(qw_ctx *c);
+// section profile of all forward calls since the last reset (wall time)
+void qw_prof_print(FILE *f, int tokens);
+void qw_prof_reset(void);
 
 // matrix x batch helper used by the layers: Y[t][r] = W[r] . X[t]
 void qw_matmul(const qw_mat *W, const float *X, int T, int ldx, float *Y, int ldy, void *scratch);
