@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+Write a complete, well-commented Python module that implements an LRU cache with time-based expiry, a thread-safe wrapper, a decorator for memoizing functions, and a set of unittest test cases covering all features.<|im_end|>
+<|im_start|>assistant
+<think></think>

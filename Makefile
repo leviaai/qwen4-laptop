@@ -1,0 +1,69 @@
+# qwen4-laptop engine (Linux). Windows builds use CMakeLists.txt.
+CC      ?= gcc
+BASE    := -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -fno-fast-math
+PLAIN   := $(BASE) -march=x86-64 -mtune=generic
+# code that only runs after the CPU check may use AVX2; never AVX-512
+V3      := $(BASE) -march=x86-64-v3 -mno-avx512f
+LDLIBS  := -lm -lpthread
+
+B := build
+# built for plain x86-64: entry point, CPU check, platform layer, scalar reference
+PLAIN_SRC := src/main.c src/cpu.c src/platform_linux.c src/kernels_scalar.c
+# everything else assumes AVX2 is present
+V3_SRC    := src/kernels_avx2.c src/json.c src/loader.c src/model.c src/tokenizer.c src/sampler.c \
+             src/experts.c src/ngram.c
+
+PLAIN_OBJ := $(PLAIN_SRC:src/%.c=$(B)/%.o)
+V3_OBJ    := $(V3_SRC:src/%.c=$(B)/%.o)
+LIB_OBJ   := $(filter-out $(B)/main.o,$(PLAIN_OBJ)) $(V3_OBJ)
+
+all: qwen4
+
+$(B):
+	mkdir -p $(B)
+
+$(PLAIN_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
+	$(CC) $(PLAIN) -c $< -o $@
+
+$(V3_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
+	$(CC) $(V3) -c $< -o $@
+
+qwen4: $(PLAIN_OBJ) $(V3_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+$(B)/test_kernels: tests/test_kernels.c $(LIB_OBJ)
+	$(CC) $(V3) -o $@ $^ $(LDLIBS)
+
+$(B)/test_loader: tests/test_loader.c $(LIB_OBJ)
+	$(CC) $(V3) -o $@ $^ $(LDLIBS)
+
+test: $(B)/test_kernels qwen4
+	$(B)/test_kernels
+	tests/golden_small.sh
+
+# full-model checks against the llama.cpp dumps in ~/ref (dev box only)
+check-full: qwen4 $(B)/refdump
+	tools/check_full.sh $(PACKED)
+
+# same checks on a subset (5 prompts, 8 KLD chunks): for iterating, not for gating
+check-quick: qwen4 $(B)/refdump
+	QUICK=1 tools/check_full.sh $(PACKED)
+
+# loader byte check (M1), slow: reads all 35 GB
+check-loader: $(B)/test_loader
+	$(B)/test_loader $(PACKED)
+
+LLAMA_DIR ?= $(HOME)/llama.cpp
+$(B)/refdump: tools/refdump/refdump.cpp | $(B)
+	g++ -O2 -std=c++17 $< -I$(LLAMA_DIR)/include -I$(LLAMA_DIR)/ggml/include -L$(LLAMA_DIR)/build/bin \
+	    -lllama -lggml -lggml-base -Wl,-rpath,$(LLAMA_DIR)/build/bin -o $@
+
+PACKED ?= $(HOME)/packed
+
+clean:
+	rm -rf $(B) qwen4
+
+.PHONY: all test check-full check-quick check-loader clean
+
+$(B)/test_blocks: tests/test_blocks.c $(LIB_OBJ)
+	$(CC) $(V3) -o $@ $^ $(LDLIBS)

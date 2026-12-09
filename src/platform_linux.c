@@ -1,0 +1,243 @@
+// Linux implementation of platform.h: pthreads, O_DIRECT + pread, mmap, /proc/meminfo.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <immintrin.h>
+
+#include "platform.h"
+
+// ---------------------------------------------------------------- memory
+
+static atomic_size_t g_allocated;
+static size_t g_budget;
+
+void qw_set_ram_budget(size_t b) { g_budget = b; }
+size_t qw_ram_budget(void) { return g_budget; }
+size_t qw_allocated_bytes(void) { return atomic_load(&g_allocated); }
+
+void *qw_alloc(size_t n) {
+    size_t now = atomic_fetch_add(&g_allocated, n) + n;
+    if (g_budget && now > g_budget)
+        QW_DIE("RAM budget exceeded: need %.2f GB, budget %.2f GB", now / 1e9, g_budget / 1e9);
+    void *p = NULL;
+    // header keeps the size so qw_free can uncount it
+    if (posix_memalign(&p, 64, n + 64)) QW_DIE("out of memory allocating %zu bytes", n);
+    memset(p, 0, n + 64);
+    *(size_t *) p = n;
+    return (char *) p + 64;
+}
+
+void qw_free(void *p) {
+    if (!p) return;
+    char *base = (char *) p - 64;
+    atomic_fetch_sub(&g_allocated, *(size_t *) base);
+    free(base);
+}
+
+size_t qw_mem_available(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    size_t kb = 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+    fclose(f);
+    size_t avail = kb * 1024;
+    // a container's cgroup limit can be lower than what the host reports
+    f = fopen("/sys/fs/cgroup/memory.max", "r");
+    if (f) {
+        size_t lim;
+        if (fscanf(f, "%zu", &lim) == 1 && lim < avail) avail = lim;
+        fclose(f);
+    }
+    return avail;
+}
+
+size_t qw_peak_rss(void) {
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return (size_t) ru.ru_maxrss * 1024;
+}
+
+double qw_time(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+// ---------------------------------------------------------------- files
+
+struct qw_file { int fd; int direct; };
+
+qw_file *qw_file_open(const char *path, int direct) {
+    int fd = open(path, O_RDONLY | (direct ? O_DIRECT : 0));
+    if (fd < 0 && direct) {   // some filesystems (tmpfs, overlay on old kernels) refuse O_DIRECT
+        fd = open(path, O_RDONLY);
+        direct = 0;
+    }
+    if (fd < 0) return NULL;
+    qw_file *f = malloc(sizeof *f);
+    f->fd = fd;
+    f->direct = direct;
+    return f;
+}
+
+void qw_file_close(qw_file *f) { if (f) { close(f->fd); free(f); } }
+
+int64_t qw_file_size(qw_file *f) {
+    struct stat st;
+    return fstat(f->fd, &st) ? -1 : (int64_t) st.st_size;
+}
+
+int qw_file_read(qw_file *f, void *buf, size_t size, int64_t off) {
+    char *p = buf;
+    while (size) {
+        ssize_t r = pread(f->fd, p, size, off);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        if (r == 0) return -1;
+        p += r; size -= (size_t) r; off += r;
+    }
+    return 0;
+}
+
+const void *qw_mmap(const char *path, size_t *size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    fstat(fd, &st);
+    void *p = mmap(NULL, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return NULL;
+    *size = (size_t) st.st_size;
+    return p;
+}
+
+void qw_munmap(const void *p, size_t size) { munmap((void *) p, size); }
+
+int qw_path_exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
+
+int qw_cpu_count(void) {
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0) return CPU_COUNT(&set);
+    return (int) sysconf(_SC_NPROCESSORS_ONLN);
+}
+
+// ---------------------------------------------------------------- threads
+
+struct qw_thread { pthread_t t; };
+struct qw_mutex { pthread_mutex_t m; };
+struct qw_cond { pthread_cond_t c; };
+
+typedef struct { void (*fn)(void *); void *arg; } thread_start;
+static void *thread_tramp(void *p) { thread_start s = *(thread_start *) p; free(p); s.fn(s.arg); return NULL; }
+
+qw_thread *qw_thread_start(void (*fn)(void *), void *arg) {
+    qw_thread *t = malloc(sizeof *t);
+    thread_start *s = malloc(sizeof *s);
+    s->fn = fn; s->arg = arg;
+    if (pthread_create(&t->t, NULL, thread_tramp, s)) QW_DIE("pthread_create failed");
+    return t;
+}
+void qw_thread_join(qw_thread *t) { pthread_join(t->t, NULL); free(t); }
+qw_mutex *qw_mutex_new(void) { qw_mutex *m = malloc(sizeof *m); pthread_mutex_init(&m->m, NULL); return m; }
+void qw_mutex_lock(qw_mutex *m) { pthread_mutex_lock(&m->m); }
+void qw_mutex_unlock(qw_mutex *m) { pthread_mutex_unlock(&m->m); }
+qw_cond *qw_cond_new(void) { qw_cond *c = malloc(sizeof *c); pthread_cond_init(&c->c, NULL); return c; }
+void qw_cond_wait(qw_cond *c, qw_mutex *m) { pthread_cond_wait(&c->c, &m->m); }
+void qw_cond_broadcast(qw_cond *c) { pthread_cond_broadcast(&c->c); }
+
+// Worker pool. Workers spin briefly on the job generation, then sleep on a condition variable.
+static struct {
+    int n;
+    pthread_t *threads;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    atomic_int gen;          // incremented per job
+    atomic_int next;         // next task index
+    atomic_int done;         // workers finished with the current job
+    atomic_int sleeping;
+    int stop;
+    qw_task_fn fn;
+    void *ctx;
+    int n_tasks;
+} P;
+
+static void pool_work(int thread) {
+    for (;;) {
+        int t = atomic_fetch_add(&P.next, 1);
+        if (t >= P.n_tasks) break;
+        P.fn(P.ctx, t, thread);
+    }
+}
+
+static void *pool_main(void *arg) {
+    const int id = (int) (intptr_t) arg;
+    int seen = 0;
+    for (;;) {
+        int spins = 0;
+        while (atomic_load_explicit(&P.gen, memory_order_acquire) == seen) {
+            if (++spins < 20000) { _mm_pause(); continue; }
+            pthread_mutex_lock(&P.mu);
+            atomic_fetch_add(&P.sleeping, 1);
+            while (atomic_load(&P.gen) == seen && !P.stop) pthread_cond_wait(&P.cv, &P.mu);
+            atomic_fetch_sub(&P.sleeping, 1);
+            pthread_mutex_unlock(&P.mu);
+            spins = 0;
+        }
+        if (P.stop) return NULL;
+        seen = atomic_load(&P.gen);
+        pool_work(id);
+        atomic_fetch_add_explicit(&P.done, 1, memory_order_release);
+    }
+}
+
+void qw_pool_init(int n) {
+    if (n < 1) n = 1;
+    P.n = n;
+    pthread_mutex_init(&P.mu, NULL);
+    pthread_cond_init(&P.cv, NULL);
+    P.threads = calloc((size_t) n, sizeof(pthread_t));
+    for (int i = 1; i < n; i++) pthread_create(&P.threads[i], NULL, pool_main, (void *) (intptr_t) i);
+}
+
+int qw_pool_size(void) { return P.n ? P.n : 1; }
+
+void qw_pool_run(qw_task_fn fn, void *ctx, int n_tasks) {
+    if (P.n <= 1 || n_tasks <= 1) {
+        for (int t = 0; t < n_tasks; t++) fn(ctx, t, 0);
+        return;
+    }
+    P.fn = fn; P.ctx = ctx; P.n_tasks = n_tasks;
+    atomic_store(&P.next, 0);
+    atomic_store(&P.done, 0);
+    atomic_fetch_add_explicit(&P.gen, 1, memory_order_release);
+    if (atomic_load(&P.sleeping)) {
+        pthread_mutex_lock(&P.mu);
+        pthread_cond_broadcast(&P.cv);
+        pthread_mutex_unlock(&P.mu);
+    }
+    pool_work(0);
+    while (atomic_load_explicit(&P.done, memory_order_acquire) < P.n - 1) _mm_pause();
+}
+
+void qw_pool_shutdown(void) {
+    if (P.n <= 1) return;
+    pthread_mutex_lock(&P.mu);
+    P.stop = 1;
+    atomic_fetch_add(&P.gen, 1);
+    pthread_cond_broadcast(&P.cv);
+    pthread_mutex_unlock(&P.mu);
+    for (int i = 1; i < P.n; i++) pthread_join(P.threads[i], NULL);
+    free(P.threads);
+    P.n = 0;
+}

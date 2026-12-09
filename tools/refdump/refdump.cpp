@@ -1,3 +1,4 @@
+#include <iterator>
 // refdump: run llama.cpp on one prompt and save reference data for the engine's checks.
 //
 //   refdump -m model.gguf -f prompt.txt -o outdir [-n 256] [-t 16] [-c 8192]
@@ -117,6 +118,8 @@ int main(int argc, char ** argv) {
                         "ffn_moe_topk-[0-9]+|ffn_moe_weights_norm-[0-9]+|ffn_out-[0-9]+|attn_output-[0-9]+|"
                         "linear_attn_out-[0-9]+|result_norm|result_output";
     int n_gen = 256, n_threads = 16, n_ctx = 8192;
+    bool no_repack = false;
+    std::string teacher_path;
     bool tensors = true;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -126,6 +129,8 @@ int main(int argc, char ** argv) {
         else if (a == "-o") out_dir = next();
         else if (a == "-n") n_gen = atoi(next().c_str());
         else if (a == "-t") n_threads = atoi(next().c_str());
+        else if (a == "--no-repack") no_repack = true;
+        else if (a == "--teacher") teacher_path = next();
         else if (a == "-c") n_ctx = atoi(next().c_str());
         else if (a == "--names") names = next();
         else if (a == "--no-tensors") tensors = false;
@@ -147,6 +152,7 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
+    if (no_repack) mp.use_extra_bufts = false;
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
     if (!model) { fprintf(stderr, "failed to load model\n"); return 1; }
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -190,6 +196,31 @@ int main(int argc, char ** argv) {
     write_file(out_dir + "/argmax.i32", am.data(), am.size() * 4);
     write_file(out_dir + "/logits_last.f32", llama_get_logits_ith(ctx, nt - 1), (size_t) n_vocab * 4);
     llama_batch_free(b);
+
+    // teacher forcing: feed a given continuation, count how often our argmax predicts it
+    if (!teacher_path.empty()) {
+        std::ifstream tf(teacher_path, std::ios::binary);
+        std::vector<char> ref((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+        std::vector<int32_t> tt(ref.size() / 4);
+        memcpy(tt.data(), ref.data(), tt.size() * 4);
+        int agree = 0, ties = 0, hard = 0;
+        double worst = 0;
+        std::vector<float> last(llama_get_logits_ith(ctx, nt - 1), llama_get_logits_ith(ctx, nt - 1) + n_vocab);
+        for (size_t i = 0; i < tt.size(); i++) {
+            int best = 0;
+            for (int v = 1; v < n_vocab; v++) if (last[v] > last[best]) best = v;
+            if (best == tt[i]) agree++;
+            else { double gap = last[best] - last[tt[i]]; worst = std::max(worst, gap); if (gap < 1.0) ties++; else hard++; }
+            if (i + 1 == tt.size()) break;
+            llama_token c = tt[i];
+            llama_batch g = llama_batch_get_one(&c, 1);
+            if (llama_decode(ctx, g)) { fprintf(stderr, "decode failed\n"); return 1; }
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            last.assign(lg, lg + n_vocab);
+        }
+        printf("teacher: %d/%zu agree, %d near-ties, %d hard misses, worst gap %.3f\n", agree, tt.size(), ties, hard, worst);
+        return 0;
+    }
 
     // greedy generation
     std::vector<int32_t> gen;

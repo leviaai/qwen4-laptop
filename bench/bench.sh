@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Benchmark the engine (and llama.cpp on the same machine) and append one row per run to
+# bench/results.csv, the only place speed claims come from.
+#
+#   bench/bench.sh [engine|llama|both] [RAM_CAPS...]
+#
+#   RAM_CAPS: e.g. 8G 16G (engine only; "none" = no budget). Default: 8G 16G.
+#   env: PACKED (~/packed), GGUF (llama.cpp model), THREADS (all cores), IO_LIMIT (e.g. 500M),
+#        MACHINE (label, default hostname), DISK (label), CPUSET (e.g. 0-3, uses taskset)
+#
+# Memory bandwidth cannot be throttled and llama.cpp has no RAM budget, so llama.cpp rows are
+# "none" (unlimited) unless run on a real machine with that much RAM.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+WHAT=${1:-both}; shift || true
+CAPS=("$@"); [ ${#CAPS[@]} -gt 0 ] || CAPS=(8G 16G)
+PACKED=${PACKED:-$HOME/packed}
+GGUF=${GGUF:-$HOME/models/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}
+LLAMA=${LLAMA:-$HOME/llama.cpp/build/bin}
+THREADS=${THREADS:-$(nproc)}
+MACHINE=${MACHINE:-$(hostname)}
+DISK=${DISK:-$(lsblk -dno MODEL "$(df --output=source "$PACKED" | tail -1 | sed 's/p\?[0-9]*$//')" 2>/dev/null | head -1 | xargs || echo unknown)}
+CPU=$(lscpu | sed -n 's/^Model name:\s*//p' | head -1)
+COMMIT=$(git rev-parse --short HEAD)$(git diff --quiet || echo -dirty)
+OUT=bench/results.csv
+PIN=(); [ -n "${CPUSET:-}" ] && PIN=(taskset -c "$CPUSET")
+HDR="date,commit,machine,cpu,threads,ram_cap,io_limit,disk,engine,prompt_tps,gen_tps,ttft_s,peak_rss_gb,ssd_mb_per_tok,expert_hit,mtp_accept,sustained_tps,notes"
+[ -f "$OUT" ] || echo "$HDR" > "$OUT"
+
+row() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ),$COMMIT,$MACHINE,\"$CPU\",$THREADS,$1,${IO_LIMIT:-none},\"$DISK\",$2,$3" | tee -a "$OUT"; }
+
+if [ "$WHAT" = engine ] || [ "$WHAT" = both ]; then
+  make -s qwen4
+  for cap in "${CAPS[@]}"; do
+    args=(-m "$PACKED" -t "$THREADS")
+    [ "$cap" != none ] && args+=(--ram-budget "$cap")
+    [ -n "${IO_LIMIT:-}" ] && args+=(--io-limit "$IO_LIMIT")
+    r=$("${PIN[@]}" ./qwen4 bench "${args[@]}" | tail -1)
+    get() { echo "$r" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+    row "$cap" "qwen4,$(get prompt_tps),$(get gen_tps),$(get ttft_s),$(get peak_rss_gb),$(get ssd_mb_per_tok),$(get expert_hit),,,"
+  done
+fi
+
+if [ "$WHAT" = llama ] || [ "$WHAT" = both ]; then
+  # llama-bench: pp512 and tg256, CPU only, same thread count
+  j=$("${PIN[@]}" "$LLAMA/llama-bench" -m "$GGUF" -p 512 -n 256 -t "$THREADS" -o json 2>/dev/null)
+  pp=$(echo "$j" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(round(x["avg_ts"],2) for x in d if x["n_prompt"]>0))')
+  tg=$(echo "$j" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(round(x["avg_ts"],2) for x in d if x["n_gen"]>0))')
+  build=$(echo "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["build_commit"])')
+  row none "llama.cpp,$pp,$tg,,,,,,,llama.cpp $build"
+fi

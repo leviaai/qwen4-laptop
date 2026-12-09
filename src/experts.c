@@ -1,0 +1,280 @@
+// Expert manager. See experts.h.
+//
+// Direct mode cache policy (spec "Cache policy"):
+//  - every (layer, expert) has a use count; all counts are halved every AGE_TOKENS tokens (ageing).
+//  - a miss loads into a free slot, or evicts the cached expert with the lowest count, but only if that
+//    count is lower than the incoming expert's. Otherwise the blob goes to a small transient ring that
+//    is never part of the long-lived cache: a cold expert can never evict a frequently used one.
+//  - experts used by the current layer are pinned until qw_experts_release().
+//  - one blob (gate|up|down) is one direct read.
+#include <math.h>
+#include "experts.h"
+#include "platform.h"
+
+#define AGE_TOKENS 128
+#define TRANSIENT_SLOTS 24
+#define MAX_JOBS 4096
+
+enum { S_EMPTY, S_LOADING, S_READY };
+
+typedef struct {
+    int key;          // layer * n_expert + id, -1 if empty
+    int state;
+    int pins;
+    int transient;
+    int prefetched;   // loaded by a prefetch and not used yet
+} slot;
+
+typedef struct { int slot; int64_t off; size_t size; int prio; } job;
+
+struct qw_experts {
+    qw_model *m;
+    qw_experts_params p;
+    int n_layers, n_expert;
+    // mmap mode
+    const uint8_t *map;
+    size_t map_size;
+    // direct mode
+    qw_file *f;
+    size_t blob_max;
+    int n_slots, n_cached;            // n_slots = n_cached + TRANSIENT_SLOTS
+    uint8_t *mem;
+    slot *slots;
+    int *where;                        // key -> slot or -1
+    float *count;                      // key -> use count (aged)
+    int transient_next;
+    int *pinned[QW_MAX_LAYERS];        // keys pinned per layer
+    int n_pinned[QW_MAX_LAYERS];
+    uint64_t uses_since_age;
+    // io
+    qw_mutex *mu;
+    qw_cond *cv_job, *cv_done;
+    job jobs[MAX_JOBS];
+    int job_head, job_count;
+    qw_thread **io;
+    int stop;
+    double io_next_free;               // --io-limit token bucket
+    qw_experts_stats st;
+};
+
+static inline uint8_t *slot_mem(qw_experts *x, int s) { return x->mem + (size_t) s * x->blob_max; }
+
+static void io_main(void *arg) {
+    qw_experts *x = arg;
+    for (;;) {
+        qw_mutex_lock(x->mu);
+        while (!x->job_count && !x->stop) qw_cond_wait(x->cv_job, x->mu);
+        if (x->stop) { qw_mutex_unlock(x->mu); return; }
+        // highest priority first (requests before prefetches), FIFO within a priority
+        int best = -1;
+        for (int i = 0; i < x->job_count; i++) {
+            int k = (x->job_head + i) % MAX_JOBS;
+            if (best < 0 || x->jobs[k].prio > x->jobs[best].prio) best = k;
+        }
+        job j = x->jobs[best];
+        // remove best: move the head job into its place
+        x->jobs[best] = x->jobs[x->job_head];
+        x->job_head = (x->job_head + 1) % MAX_JOBS;
+        x->job_count--;
+        double wait_until = 0;
+        if (x->p.io_limit > 0) {
+            double now = qw_time();
+            if (x->io_next_free < now) x->io_next_free = now;
+            wait_until = x->io_next_free;
+            x->io_next_free += (double) j.size / x->p.io_limit;
+        }
+        qw_mutex_unlock(x->mu);
+
+        if (wait_until > 0) while (qw_time() < wait_until) { /* throttle */ }
+        if (qw_file_read(x->f, slot_mem(x, j.slot), j.size, j.off)) QW_DIE("expert read failed at offset %lld", (long long) j.off);
+
+        qw_mutex_lock(x->mu);
+        x->slots[j.slot].state = S_READY;
+        x->st.bytes_read += j.size;
+        qw_cond_broadcast(x->cv_done);
+        qw_mutex_unlock(x->mu);
+    }
+}
+
+qw_experts *qw_experts_open(qw_model *m, qw_experts_params p) {
+    qw_experts *x = calloc(1, sizeof *x);
+    x->m = m;
+    x->p = p;
+    x->n_layers = m->hp.n_layer_all;
+    x->n_expert = m->hp.n_expert;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/experts.bin", m->dir);
+    if (!p.direct) {
+        x->map = qw_mmap(path, &x->map_size);
+        if (!x->map) QW_DIE("cannot map %s", path);
+        return x;
+    }
+    x->f = qw_file_open(path, 1);
+    if (!x->f) QW_DIE("cannot open %s", path);
+    for (int il = 0; il < x->n_layers; il++) x->blob_max = QW_MAX(x->blob_max, m->layers[il].ex_blob);
+    x->n_cached = (int) (p.cache_bytes / x->blob_max);
+    if (x->n_cached < 0) x->n_cached = 0;
+    x->n_slots = x->n_cached + TRANSIENT_SLOTS;
+    // slot memory must be 4 KB aligned for O_DIRECT
+    uint8_t *raw = qw_alloc((size_t) x->n_slots * x->blob_max + 4096);
+    x->mem = (uint8_t *) (((uintptr_t) raw + 4095) & ~(uintptr_t) 4095);
+    x->slots = calloc((size_t) x->n_slots, sizeof(slot));
+    for (int s = 0; s < x->n_slots; s++) { x->slots[s].key = -1; x->slots[s].transient = s >= x->n_cached; }
+    const int nkeys = x->n_layers * x->n_expert;
+    x->where = malloc(sizeof(int) * (size_t) nkeys);
+    x->count = calloc((size_t) nkeys, sizeof(float));
+    for (int k = 0; k < nkeys; k++) x->where[k] = -1;
+    for (int il = 0; il < x->n_layers; il++) x->pinned[il] = malloc(sizeof(int) * (size_t) x->n_expert * 4);
+    x->mu = qw_mutex_new();
+    x->cv_job = qw_cond_new();
+    x->cv_done = qw_cond_new();
+    int nt = QW_MAX(1, p.io_threads);
+    x->io = calloc((size_t) nt, sizeof(qw_thread *));
+    for (int i = 0; i < nt; i++) x->io[i] = qw_thread_start(io_main, x);
+    x->st.slots = x->n_cached;
+    return x;
+}
+
+void qw_experts_close(qw_experts *x) {
+    if (!x) return;
+    if (x->map) qw_munmap(x->map, x->map_size);
+    if (x->f) {
+        qw_mutex_lock(x->mu);
+        x->stop = 1;
+        qw_cond_broadcast(x->cv_job);
+        qw_mutex_unlock(x->mu);
+        for (int i = 0; i < QW_MAX(1, x->p.io_threads); i++) qw_thread_join(x->io[i]);
+        qw_file_close(x->f);
+    }
+    free(x);
+}
+
+static inline int key_of(qw_experts *x, int layer, int id) { return layer * x->n_expert + id; }
+
+// pick a slot for key (caller holds the lock). returns -1 if none (prefetch only)
+static int pick_slot(qw_experts *x, int key, int for_prefetch) {
+    // a free cache slot
+    int victim = -1;
+    float vcount = INFINITY;
+    for (int s = 0; s < x->n_cached; s++) {
+        slot *sl = &x->slots[s];
+        if (sl->key < 0) return s;
+        if (sl->pins || sl->state == S_LOADING) continue;
+        // an unused prefetch is cheap to drop
+        float c = sl->prefetched ? -1.0f : x->count[sl->key];
+        if (c < vcount) { vcount = c; victim = s; }
+    }
+    if (victim >= 0 && vcount < x->count[key]) return victim;
+    if (for_prefetch) return -1;
+    // transient ring
+    for (int tries = 0; tries < TRANSIENT_SLOTS; tries++) {
+        int s = x->n_cached + x->transient_next;
+        x->transient_next = (x->transient_next + 1) % TRANSIENT_SLOTS;
+        if (!x->slots[s].pins && x->slots[s].state != S_LOADING) return s;
+    }
+    if (victim >= 0) return victim;   // everything transient is busy: fall back to the coldest cached one
+    QW_DIE("expert cache: no free slot (cache too small for one layer?)");
+}
+
+static void start_load(qw_experts *x, int layer, int id, int prio) {
+    const int key = key_of(x, layer, id);
+    if (x->where[key] >= 0) return;
+    int s = pick_slot(x, key, prio == 0);
+    if (s < 0) return;
+    slot *sl = &x->slots[s];
+    if (sl->key >= 0) x->where[sl->key] = -1;
+    sl->key = key;
+    sl->state = S_LOADING;
+    sl->prefetched = prio == 0;
+    x->where[key] = s;
+    if (x->job_count >= MAX_JOBS) QW_DIE("expert io queue overflow");
+    const qw_layer *L = &x->m->layers[layer];
+    job *j = &x->jobs[(x->job_head + x->job_count) % MAX_JOBS];
+    j->slot = s;
+    j->off = L->ex_offset + (int64_t) id * (int64_t) L->ex_blob;
+    j->size = L->ex_blob;
+    j->prio = prio;
+    x->job_count++;
+    if (prio == 0) x->st.prefetch_issued++;
+    qw_cond_broadcast(x->cv_job);
+}
+
+static void age_counts(qw_experts *x) {
+    const int nkeys = x->n_layers * x->n_expert;
+    for (int k = 0; k < nkeys; k++) x->count[k] *= 0.5f;
+}
+
+void qw_experts_request(qw_experts *x, int layer, const int *ids, int n) {
+    if (x->map) return;
+    qw_mutex_lock(x->mu);
+    for (int i = 0; i < n; i++) {
+        const int key = key_of(x, layer, ids[i]);
+        x->count[key] += 1.0f;
+        int s = x->where[key];
+        if (s >= 0) {
+            x->st.hits++;
+            if (x->slots[s].prefetched) { x->slots[s].prefetched = 0; x->st.prefetch_used++; }
+        } else {
+            x->st.misses++;
+            start_load(x, layer, ids[i], 1);
+            s = x->where[key];
+        }
+        x->slots[s].pins++;
+        x->pinned[layer][x->n_pinned[layer]++] = key;
+    }
+    if (++x->uses_since_age >= (uint64_t) AGE_TOKENS * (uint64_t) x->m->hp.n_layer) {
+        age_counts(x);
+        x->uses_since_age = 0;
+    }
+    qw_mutex_unlock(x->mu);
+}
+
+void qw_experts_prefetch(qw_experts *x, int layer, const int *ids, int n) {
+    if (x->map) return;
+    qw_mutex_lock(x->mu);
+    for (int i = 0; i < n; i++) start_load(x, layer, ids[i], 0);
+    qw_mutex_unlock(x->mu);
+}
+
+static const uint8_t *map_blob(qw_experts *x, int layer, int id) {
+    const qw_layer *L = &x->m->layers[layer];
+    return x->map + L->ex_offset + (size_t) id * L->ex_blob;
+}
+
+const uint8_t *qw_experts_try(qw_experts *x, int layer, int id) {
+    if (x->map) return map_blob(x, layer, id);
+    qw_mutex_lock(x->mu);
+    int s = x->where[key_of(x, layer, id)];
+    const uint8_t *r = s >= 0 && x->slots[s].state == S_READY ? slot_mem(x, s) : NULL;
+    qw_mutex_unlock(x->mu);
+    return r;
+}
+
+const uint8_t *qw_experts_get(qw_experts *x, int layer, int id) {
+    if (x->map) return map_blob(x, layer, id);
+    const int key = key_of(x, layer, id);
+    qw_mutex_lock(x->mu);
+    int s = x->where[key];
+    if (s < 0) QW_DIE("expert %d/%d used without a request", layer, id);
+    if (x->slots[s].state != S_READY) {
+        double t0 = qw_time();
+        while (x->slots[s].state != S_READY) qw_cond_wait(x->cv_done, x->mu);
+        x->st.wait_s += qw_time() - t0;
+    }
+    qw_mutex_unlock(x->mu);
+    return slot_mem(x, s);
+}
+
+void qw_experts_release(qw_experts *x, int layer) {
+    if (x->map) return;
+    qw_mutex_lock(x->mu);
+    for (int i = 0; i < x->n_pinned[layer]; i++) {
+        int s = x->where[x->pinned[layer][i]];
+        if (s >= 0 && x->slots[s].pins > 0) x->slots[s].pins--;
+    }
+    x->n_pinned[layer] = 0;
+    qw_mutex_unlock(x->mu);
+}
+
+qw_experts_stats qw_experts_get_stats(qw_experts *x) { return x->st; }
+void qw_experts_reset_stats(qw_experts *x) { int s = x->st.slots; memset(&x->st, 0, sizeof x->st); x->st.slots = s; }
