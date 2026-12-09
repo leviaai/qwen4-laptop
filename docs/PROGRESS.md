@@ -9,13 +9,18 @@ Newest first within each section. Dates are 2026.
 | M0 facts and reference | done | docs/FACTS.md; ~/ref has dumps for all 20 prompts (llama.cpp 279ba5e, UD-Q4_K_M) |
 | M1 repacker and loader | done | `make check-loader`: every tensor matches the GGUF SHA-256 |
 | M2 tokenizer and single layers | done | token ids identical on all 20 prompts; every block of all 40 layers matches llama.cpp on its own inputs |
-| M3 full forward pass | done; KLD criterion pending a decision (below) | teacher and perplexity PASS; KLD at llama.cpp's own single-token floor |
+| M3 full forward pass | done | check-full PASS with the single-token KLD floor (decided 9 Dec, below) |
 | M4 experts from SSD | done | check-full at 16G and 8G identical to in-RAM |
 | M5 n-gram from SSD | done | row cache, deduplicated sorted page reads; 0.5-0.9 ms/token |
 | M6 smart cache and prefetch | done except prefetch | hit rate at 8G 70.6% -> 82.3%; prefetch neutral at 2 GB/s and 1 GB/s (within 1%), stays off |
 | M7 MTP | done | MTP-on output identical to MTP-off (tests/mtp_equal.sh, greedy and sampled); 80% acceptance, 2.46 tokens/pass; generation +38% in RAM, +33% at 8G |
 | Prefill | behind llama.cpp | 62 vs 83 tok/s in a same-window comparison; needs a tiled integer GEMM (M8) |
-| v0.9 Linux release | packaged | static binary, install.sh (peak-space check, --keep-gguf), `qwen4 doctor` |
+| v0.9 Linux release | released as v0.9-linux | static binary, install.sh (peak-space check, --keep-gguf), `qwen4 doctor` |
+| M8 prompt GEMM | on hold | owner's decision 9 Dec: real laptop numbers first |
+
+### Notes for later milestones
+- M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
+  automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off).
 
 ### Speed (bench/results.csv, AMD EPYC 7282, 16 threads, ~500-token prompt + 256 greedy tokens)
 
@@ -50,7 +55,7 @@ Budgets and simulated slow disks (20:55-21:15, one run each, same window as each
 - The 16G prompt figure (41) is lower than 8G (51) in this table only because of host load at that
   minute; profiles taken together show 16G at least as fast as 8G.
 
-### KLD: root cause found (9 Dec)
+### KLD: root cause and decision (9 Dec)
 
 The base logits come from llama.cpp's batched (ubatch 512) kernels; the floor rule compared the
 engine with llama.cpp --no-repack at the same batch size. Generation is single-token, and
@@ -63,7 +68,8 @@ llama.cpp's own single-token path (ubatch 1) is as far from the base as the engi
 | engine | 0.028881 | 0.289054 | 93.73% |
 
 Against the single-token floor the engine is 1.08x mean, 0.97x p99, -0.24 pt same-top: inside the
-rule. Switching the floor to ubatch 1 is a criterion change and needs the owner's decision.
+rule. Decision (owner, 9 Dec): the KLD floor is llama.cpp's single-token run (`-b 512 -ub 1`), like
+with like; docs/SPEC.md and tools/check_full.sh updated.
 Attention sub-steps (QK-norm, RoPE, dense selection at 512 context, softmax, V) were not the cause.
 
 ## Lessons

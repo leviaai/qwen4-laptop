@@ -14,6 +14,7 @@
 #include <sys/statvfs.h>
 #include "decode.h"
 #include "../build/bench_prompt.h"   // generated from bench/prompt.txt
+#include "../build/version.h"        // QW_VERSION, from git describe
 #include "common.h"
 #include "cpu.h"
 #include "experts.h"
@@ -801,10 +802,12 @@ static int cmd_doctor(const opts *o) {
                 file_size(dir, "backbone.bin") / 1e9);
     printf("Verdict    %s\n", bad ? "this machine does not meet the requirements" : "OK: run  qwen4 chat");
     if (!bad) printf("           measured speeds per machine: bench/results.csv; on yours: qwen4 bench\n");
+    printf("Version    qwen4 %s\n", QW_VERSION);
     return bad ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version"))) { printf("qwen4 %s\n", QW_VERSION); return 0; }
     // doctor reports a missing AVX2 instead of exiting
     if (argc > 1 && !strcmp(argv[1], "doctor")) { opts o; parse(&o, argc, argv); return cmd_doctor(&o); }
     qw_cpu_check_or_die();

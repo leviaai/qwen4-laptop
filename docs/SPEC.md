@@ -11,7 +11,7 @@ The engine is a single-purpose C program that runs Qwen4-35B-A3B on an ordinary 
 
 ### v1 goals
 - Run Qwen4-35B-A3B on most x86 laptops from roughly 2013 onward, minimum 8 GB RAM.
-- Produce the same output as the llama.cpp reference (identical tokens under greedy decoding on the test prompts).
+- Match the llama.cpp reference as closely as llama.cpp matches itself (see "Correctness testing"; identical greedy tokens was dropped on 9 Dec).
 - Install with one command on Windows and Linux: engine from GitHub Releases, model from Hugging Face.
 - Tune itself to each machine on first run.
 - Generate faster than llama.cpp on the same laptop at 8 GB and 16 GB of RAM.
@@ -188,16 +188,28 @@ No speed work is merged until the engine matches llama.cpp layer by layer on the
 - llama.cpp's llama-eval-callback tool dumps intermediate tensors. Keep, for each prompt: embeddings, each layer's output, router top-8 indices and weights, n-gram rows fetched, final logits, MTP logits.
 - Dumps are stored outside Git (several GB). A small subset (first 2 layers, 2 prompts) is kept in the repo for CI.
 
-### Pass criteria (starting values, tighten once stable)
+### Pass criteria (revised 9 Dec)
 
 | Check | Pass |
 |---|---|
-| Each layer's output | Cosine similarity ≥ 0.999 with the reference |
-| Router choices | Same top-8 set on ≥ 99% of positions |
+| Each block, given llama.cpp's own inputs (`make test`) | Cosine similarity ≥ 0.99999; same top-8 experts on every position |
+| Tokenizer (`make test`) | Same token ids on all 20 prompts |
 | N-gram hashes and rows | Bit-exact |
-| Final logits | Same argmax on every position of the test prompts |
-| Greedy generation | Same 256 tokens on all 20 prompts |
+| Teacher-forced next-token agreement, ~6.6k tokens (`make check-full`) | ≥ floor − 1 point; floor = llama.cpp with plain (--no-repack) weights |
+| KL divergence vs llama.cpp's logits, wikitext-2, 40 × 512 (`make check-full`) | Mean and 99th percentile ≤ 1.10 × floor; same top token ≥ floor − 0.5 points; floor = llama.cpp evaluating one token at a time (`-b 512 -ub 1`) |
+| Perplexity on the same text (`make check-full`) | Within 0.5% of llama.cpp's |
 | MTP on vs off | Identical output tokens |
+| Batched prefill vs one token at a time | Identical output tokens |
+
+Why not identical greedy tokens: this model amplifies rounding differences (a 1e-7 change in layer 0
+changes expert choices by layer 3), and llama.cpp itself fails the test against its own repacked
+copy. Matching bit for bit would mean copying every llama.cpp kernel and would block all speed work.
+
+Why the KLD floor is llama.cpp's single-token run: the reference logits come from llama.cpp's
+batched (ubatch 512) kernels. Generation, in llama.cpp and in the engine, evaluates one token at a
+time, and llama.cpp's own single-token path is about 1.5x further from its batched logits than its
+batched path with plain weights is (mean KLD 0.0268 vs 0.0179 on 8 chunks). A batched floor would
+fail llama.cpp's own generation path; the single-token floor compares like with like.
 | Integer kernels vs scalar reference | Bit-exact |
 | Float kernels vs scalar reference | Max relative error ≤ 1e-5 |
 
@@ -316,9 +328,9 @@ Every milestone has to pass its exit check before the next one builds on it.
 3. **M2 — Tokenizer and single layers.** Tokenizer and chat template; scalar C versions of one DeltaNet layer, one sparse-attention layer, the router and one expert, and the n-gram lookup.
    Exit: token IDs match llama.cpp on all prompts; each layer type matches its reference dump.
 4. **M3 — Full forward pass, everything in RAM.** All 40 layers with no RAM budget. AVX2 matrix-vector kernels with scalar twins.
-   Exit: greedy output identical to llama.cpp on all 20 prompts.
+   Exit: `make check-full` passes (criteria above).
 5. **M4 — Experts streamed from SSD.** Packed expert blobs, direct reads through the pread thread pool, simple fixed cache.
-   Exit: same output as M3 with --ram-budget 16G, then 8G.
+   Exit: `make check-full` passes with --ram-budget 16G, then 8G.
 6. **M5 — N-gram table from SSD.** Row reads and the page cache.
    Exit: same output; n-gram cost under ~2 ms per token.
 7. **M6 — Smart cache and prefetch.** Frequency-based cache with pinning; next-layer router prefetch; compute and I/O overlap.

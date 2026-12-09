@@ -25,7 +25,14 @@ $(B):
 $(B)/bench_prompt.h: bench/prompt.txt | $(B)
 	python3 -c "import sys,json; print('static const char qw_bench_prompt[] = ' + json.dumps(open(sys.argv[1]).read()) + ';')" $< > $@
 
-$(B)/main.o: $(B)/bench_prompt.h
+$(B)/main.o: $(B)/bench_prompt.h $(B)/version.h
+
+# version string from git, rewritten only when it changes (so main.o rebuilds only then)
+$(B)/version.h: FORCE | $(B)
+	@v="#define QW_VERSION \"$$(git describe --tags --always --dirty 2>/dev/null || echo unknown)\""; \
+	 [ "$$(cat $@ 2>/dev/null)" = "$$v" ] || echo "$$v" > $@
+.PHONY: FORCE
+FORCE:
 
 $(PLAIN_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
 	$(CC) $(PLAIN) -c $< -o $@

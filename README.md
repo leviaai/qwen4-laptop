@@ -4,7 +4,7 @@ A single-purpose C engine that runs **Qwen4-35B-A3B** on an ordinary x86 Linux m
 and an SSD. Only the 3 GB backbone has to stay in RAM. The experts (21 GB) and the n-gram table (12 GB) are read from the SSD as each token
 needs them, through a RAM cache sized to the machine.
 
-**Status: v0.9, Linux only, a preview.** Windows, the self-tuner, MTP and kernel tuning come in v1.
+**Status: v0.9, Linux only, a preview.** Windows, the self-tuner and kernel tuning (including faster prompt processing) come in v1.
 See [docs/PROGRESS.md](docs/PROGRESS.md) for what is done, how it is checked and the open problems.
 
 ## Install

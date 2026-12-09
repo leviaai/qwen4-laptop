@@ -10,6 +10,10 @@
 #      ~/ref/*/long/gen.i32) one token at a time; count next-token agreement.
 #      Pass: engine agreement >= floor agreement - 1 point.
 #   2. KL divergence vs llama-perplexity --kl-divergence-base on wikitext-2 test (40 chunks x 512).
+#      Floor: llama.cpp itself evaluating one token at a time (-b 512 -ub 1, default weights), which is
+#      how both it and the engine generate. The base logits come from llama.cpp's batched (ubatch 512)
+#      kernels, and its own single-token path is ~1.5x further from them than its batched path with
+#      plain weights (decided 9 Dec, docs/SPEC.md "Correctness testing").
 #      Pass: engine mean KLD and 99th-percentile KLD <= 1.10 x floor; same-top% >= floor - 0.5 points.
 #   3. Perplexity on the same text. Pass: within 0.5% of llama.cpp's.
 #
@@ -54,9 +58,10 @@ fi
 
 if [ "${ONLY:-kld}" = kld ] || [ -z "${ONLY:-}" ]; then
   [ -f "$KLD/base.kld" ] || { echo "missing $KLD/base.kld (see docs/PROGRESS.md for the llama-perplexity command)"; exit 1; }
-  if [ ! -f "$KLD/floor$SUF.log" ]; then
-    "$LLAMA/llama-perplexity" -m "$MODEL" -c 512 --chunks $CHUNKS -t "$THREADS" --no-repack --kl-divergence-base "$KLD/base.kld" --kl-divergence > "$KLD/floor$SUF.log.tmp" 2>&1
-    mv "$KLD/floor$SUF.log.tmp" "$KLD/floor$SUF.log"
+  FLOOR=$KLD/floor${SUF}_ub1.log
+  if [ ! -f "$FLOOR" ]; then
+    "$LLAMA/llama-perplexity" -m "$MODEL" -c 512 -b 512 -ub 1 --chunks $CHUNKS -t "$THREADS" --kl-divergence-base "$KLD/base.kld" --kl-divergence > "$FLOOR.tmp" 2>&1
+    mv "$FLOOR.tmp" "$FLOOR"
   fi
   ./qwen4 kld -m "$PACKED" -t "$THREADS" --kld-base "$KLD/base.kld" --chunks $CHUNKS ${ENGINE_ARGS:-} 2>/dev/null | grep '^kld:' > "$OUT/engine_kld.txt"
 fi
@@ -93,7 +98,7 @@ ef = f"{out}/engine_kld.txt"
 if os.path.exists(ef) and os.path.getsize(ef):
     e = dict(kv.split("=") for kv in open(ef).read().split()[1:])
     e = {k: float(v) for k, v in e.items()}
-    flog = open(f"{kld}/floor{suf}.log").read()
+    flog = open(f"{kld}/floor{suf}_ub1.log").read()
     blog = open(f"{kld}/base.log").read()
     num = lambda pat, s: float(re.search(pat, s).group(1))
     f_mean = num(r"Mean\s+KLD:\s+([0-9.]+)", flog)
@@ -107,6 +112,7 @@ if os.path.exists(ef) and os.path.getsize(ef):
     rows.append(("perplexity", f"{e['ppl']:.4f}", f"{ppl_llama:.4f} (llama.cpp)", "within 0.5%", abs(d) <= 0.5))
 
 print()
+print("floors: teacher = llama.cpp --no-repack; KLD = llama.cpp single-token (-ub 1)")
 print(f"{'check':20s} {'engine':>12s} {'llama.cpp floor':>22s} {'rule':>18s}  result")
 for name, ev, fv, rule, ok in rows:
     print(f"{name:20s} {ev:>12s} {fv:>22s} {rule:>18s}  {'PASS' if ok else 'FAIL'}")
