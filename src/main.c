@@ -12,6 +12,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include "../build/bench_prompt.h"   // generated from bench/prompt.txt
 #include "common.h"
 #include "cpu.h"
 #include "experts.h"
@@ -512,7 +513,7 @@ static int cmd_bench(const opts *o_in) {
     // prompt: bench/prompt.txt (a ~500-token document and a request, chat template applied), at most
     // 512 tokens; generation: 256 greedy tokens. A natural prompt matters: repeated text inflates the
     // expert cache hit rate.
-    char *text = read_file(o.prompt_file ? o.prompt_file : "bench/prompt.txt", NULL);
+    char *text = o.prompt_file ? read_file(o.prompt_file, NULL) : strdup(qw_bench_prompt);
     int cap = (int) strlen(text) + 16;
     int32_t *toks = malloc(sizeof(int32_t) * (size_t) cap);
     int n = qw_tokenize(e.tok, text, 1, toks, cap);

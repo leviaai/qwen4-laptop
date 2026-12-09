@@ -10,7 +10,7 @@ Newest first within each section. Dates are 2026.
 | M1 repacker and loader | done | `make check-loader`: every tensor read through the loader's offsets matches the GGUF SHA-256 (PASS, 346 s) |
 | M2 tokenizer and single layers | done | token ids identical on all 20 prompts; every block of all 40 layers matches llama.cpp on its own inputs (cosine >= 0.99999, router sets 100%) |
 | M3 full forward pass | done except KLD, see below | check-full: teacher and perplexity PASS, KLD FAIL (about 1.4x the floor) |
-| M4 experts from SSD | done | streaming output is bit-identical to in-RAM (same KLD to 6 digits at 8G, 16G and unlimited); rows in bench/results.csv |
+| M4 experts from SSD | done | check-full with --ram-budget 16G and 8G gives results identical to in-RAM on every number (6,388/6,601 teacher, KLD 0.026882, PPL 6.4236): streaming changes nothing. Same KLD FAIL as M3 |
 | M5 n-gram from SSD | done | 0.9 ms/token at 8G (target < 2 ms) |
 | M6 smart cache and prefetch | partly | frequency cache with ageing and pinning, and experts computed in waves as they arrive: done. Next-layer router prefetch: done, but slower on this NVMe, so off by default (`--prefetch`) |
 | v0.9 Linux release | packaged | static binary (`make release`), install.sh, `qwen4 doctor`, README |

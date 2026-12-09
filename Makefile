@@ -22,6 +22,11 @@ all: qwen4
 $(B):
 	mkdir -p $(B)
 
+$(B)/bench_prompt.h: bench/prompt.txt | $(B)
+	python3 -c "import sys,json; print('static const char qw_bench_prompt[] = ' + json.dumps(open(sys.argv[1]).read()) + ';')" $< > $@
+
+$(B)/main.o: $(B)/bench_prompt.h
+
 $(PLAIN_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
 	$(CC) $(PLAIN) -c $< -o $@
 
