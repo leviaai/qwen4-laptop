@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to low.<|im_end|>
+<|im_start|>user
+A train leaves at 9:40 and arrives at 13:15. How long is the journey?<|im_end|>
+<|im_start|>assistant
+<think>

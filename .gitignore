@@ -1,0 +1,10 @@
+build/
+*.o
+*.bin
+*.gguf
+/qwen4
+/test_kernels
+__pycache__/
+packed/
+dumps/
+tune.json

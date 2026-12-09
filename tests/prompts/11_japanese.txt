@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+日本の四季について簡単に説明してください。<|im_end|>
+<|im_start|>assistant
+<think></think>

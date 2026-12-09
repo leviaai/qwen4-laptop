@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+Was ist der Unterschied zwischen einem Prozess und einem Thread? Antworte kurz.<|im_end|>
+<|im_start|>assistant
+<think></think>
