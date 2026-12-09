@@ -181,8 +181,9 @@ int qw_model_load(qw_model *m, const char *dir) {
     load_hparams(m);
 
     snprintf(path, sizeof path, "%s/backbone.bin", dir);
-    m->backbone = qw_mmap(path, &m->backbone_size);
-    if (!m->backbone) { fprintf(stderr, "qwen4: cannot map %s\n", path); return -1; }
+    m->backbone_anon = !getenv("QWEN4_MMAP_BACKBONE");
+    m->backbone = m->backbone_anon ? qw_load_anon(path, &m->backbone_size) : qw_mmap(path, &m->backbone_size);
+    if (!m->backbone) { fprintf(stderr, "qwen4: cannot read %s\n", path); return -1; }
     int64_t want = json_int(json_get(json_get(json_get(m->manifest, "files"), "backbone.bin"), "size"), -1);
     if (want >= 0 && (size_t) want != m->backbone_size) {
         fprintf(stderr, "qwen4: %s is %zu bytes, manifest says %lld (incomplete download?)\n", path, m->backbone_size, (long long) want);
@@ -258,7 +259,10 @@ int qw_model_load(qw_model *m, const char *dir) {
 }
 
 void qw_model_free(qw_model *m) {
-    if (m->backbone) qw_munmap(m->backbone, m->backbone_size);
+    if (m->backbone) {
+        if (m->backbone_anon) qw_unload_anon(m->backbone, m->backbone_size);
+        else qw_munmap(m->backbone, m->backbone_size);
+    }
     json_free(m->manifest);
     memset(m, 0, sizeof *m);
 }

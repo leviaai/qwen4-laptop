@@ -7,11 +7,11 @@
 typedef struct qw_ngram qw_ngram;
 
 typedef struct {
-    int    direct;         // 0 = mmap, 1 = direct 4 KB page reads with an LRU page cache
-    size_t cache_bytes;    // direct mode: page cache size
+    int    direct;         // 0 = mmap, 1 = direct 4 KB page reads, LRU cache of rows
+    size_t cache_bytes;    // direct mode: row cache size
 } qw_ngram_params;
 
-typedef struct { uint64_t lookups, hits, misses; double time_s; int pages; } qw_ngram_stats;
+typedef struct { uint64_t lookups, hits, misses, pages_read; double time_s; int pages; } qw_ngram_stats;   // pages = cached rows
 
 qw_ngram *qw_ngram_open(qw_model *m, qw_ngram_params p);
 void qw_ngram_close(qw_ngram *g);

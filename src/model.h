@@ -7,6 +7,7 @@
 #include "json.h"
 
 #define QW_MAX_LAYERS 48
+#define QW_MAX_BATCH 256   // tokens per forward call (prefill batches; experts are read once per batch)
 #define QW_MAX_PLE_HEADS 16
 
 // A weight matrix as llama.cpp stores it: rows of `cols` elements, one row per output.
@@ -76,6 +77,7 @@ typedef struct {
     char dir[1024];
     const uint8_t *backbone;
     size_t backbone_size;
+    int backbone_anon;          // read into huge-page memory (default) rather than file-mapped
     qw_mat tok_embd, output, out_hc_down, out_hc_up;
     const float *out_hc_norm;
     qw_layer layers[QW_MAX_LAYERS];
@@ -96,6 +98,7 @@ typedef struct {
     int max_ctx;      // KV capacity in tokens
     int max_batch;    // tokens per forward call
     int n_threads;
+    int spec;         // > 0: speculative decoding (MTP): second DeltaNet bank, MTP layer KV, records
 } qw_ctx_params;
 
 typedef struct qw_ctx qw_ctx;
@@ -108,6 +111,18 @@ int     qw_ctx_pos(const qw_ctx *c);
 // n_vocab floats per token for the tokens flagged in want (or only the last token if want == NULL).
 // Returns 0 on success.
 int qw_forward(qw_ctx *c, const int32_t *tokens, int n, float *logits, const uint8_t *want);
+
+// ---- speculative decoding with the MTP head
+// final residual (hc*n_embd floats) of each token of the last qw_forward call
+const float *qw_ctx_hidden(const qw_ctx *c);
+// Open a checkpoint before one qw_forward of at most 8 tokens; qw_ctx_commit(n_keep) then keeps the
+// first n_keep of them (state and position) exactly as if only those had been run.
+void qw_ctx_checkpoint(qw_ctx *c);
+void qw_ctx_commit(qw_ctx *c, int n_keep);
+// MTP block at positions pos0..: pairs h[t] (trunk residual at pos0+t) with tokens[t] (the token after it).
+// logits: next-next token for flagged rows (last if want is NULL); h_out: residual for the next draft step.
+int qw_mtp_forward(qw_ctx *c, const float *h, const int32_t *tokens, int n, int pos0, float *logits,
+                   const uint8_t *want, float *h_out);
 
 // debug taps: when set, the forward pass calls this with named intermediate tensors
 typedef void (*qw_tap_fn)(void *ud, const char *name, int layer, const float *data, int n_per_token, int n_tokens);

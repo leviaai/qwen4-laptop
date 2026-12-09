@@ -12,6 +12,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include "decode.h"
 #include "../build/bench_prompt.h"   // generated from bench/prompt.txt
 #include "common.h"
 #include "cpu.h"
@@ -25,7 +26,8 @@
 
 typedef struct {
     const char *cmd, *model_dir, *prompt, *prompt_file, *tokens_file, *dump_dir, *out_tokens, *system, *effort, *teacher, *kld_base;
-    int n_gen, threads, ctx, raw, force_mmap, scalar, verbose, batch, no_stream, kld_chunks, bos, prefetch;
+    int n_gen, threads, ctx, raw, force_mmap, scalar, verbose, batch, no_stream, kld_chunks, bos, prefetch, mtp_max, no_warm;
+    float mtp_conf;
     size_t ram_budget;
     double io_limit;
     qw_sampler_params sp;
@@ -55,6 +57,9 @@ static void usage(void) {
         "  -t N              threads (default: one per physical core)\n"
         "  --ram-budget SIZE cap all RAM the engine allocates (e.g. 8G); experts beyond it stream from the SSD\n"
         "  --io-limit RATE   cap SSD read speed (e.g. 500M) to simulate slower disks\n"
+        "  --mtp             speculative decoding with the MTP head (same output, fewer passes)\n"
+        "  --mtp-max K       draft up to K tokens per pass (default 3, max 7)   --mtp-conf P  draft only while p(top-1) >= P (0.65)\n"
+        "  --no-warm         do not preload the experts that were hot in the last run (cold benchmarks)\n"
         "  --prefetch        read the next layer's predicted experts early (off by default: slower on the SSDs measured so far)\n"
         "  --ctx N           context length (default 8192, max 32768)\n");
     exit(1);
@@ -71,7 +76,8 @@ static void parse(opts *o, int argc, char **argv) {
     o->sp.top_p = 0.8f;
     o->sp.repeat_penalty = 1.0f;
     o->sp.presence_penalty = 0.0f;
-    o->batch = 64;
+    o->batch = 256;
+    o->mtp_conf = 0.65f;
     o->bos = -1;
     int i = 1;
     if (argc > 1 && argv[1][0] != '-') o->cmd = argv[i++];
@@ -107,6 +113,11 @@ static void parse(opts *o, int argc, char **argv) {
         else if (!strcmp(a, "--mmap")) o->force_mmap = 1;
         else if (!strcmp(a, "--no-prefetch")) o->prefetch = 0;
         else if (!strcmp(a, "--prefetch")) o->prefetch = 1;
+        else if (!strcmp(a, "--mtp")) o->mtp_max = o->mtp_max ? o->mtp_max : 3;
+        else if (!strcmp(a, "--no-mtp")) o->mtp_max = 0;
+        else if (!strcmp(a, "--no-warm")) o->no_warm = 1;
+        else if (!strcmp(a, "--mtp-max")) o->mtp_max = atoi(NEXT());
+        else if (!strcmp(a, "--mtp-conf")) o->mtp_conf = (float) atof(NEXT());
         else if (!strcmp(a, "--scalar")) o->scalar = 1;
         else if (!strcmp(a, "--batch")) o->batch = atoi(NEXT());
         else if (!strcmp(a, "--no-stream")) o->no_stream = 1;
@@ -117,7 +128,7 @@ static void parse(opts *o, int argc, char **argv) {
     }
     if (o->ctx > 32768) o->ctx = 32768;
     if (o->batch < 1) o->batch = 1;
-    if (o->batch > 64) o->batch = 64;
+    if (o->batch > QW_MAX_BATCH) o->batch = QW_MAX_BATCH;
 }
 
 // ---------------------------------------------------------------- dumps (same format as tools/refdump)
@@ -146,7 +157,7 @@ static void dump_tap(void *ud, const char *name, int layer, const float *data, i
 
 static void route_tap(void *ud, int layer, const int32_t *ids, const float *w, int k, int n_tokens) {
     char name[64];
-    float tmp[64 * 8];
+    float tmp[QW_MAX_BATCH * 8];
     for (int i = 0; i < k * n_tokens; i++) tmp[i] = (float) ids[i];
     snprintf(name, sizeof name, "ffn_moe_topk_f");
     dump_tap(ud, name, layer, tmp, k, n_tokens);
@@ -178,6 +189,8 @@ typedef struct {
     qw_ctx *ctx;
     qw_tokenizer *tok;
     float *logits;
+    qw_dec *dec;
+    char hot_path[1100];   // warm-start file ("" = do not save)
 } engine;
 
 static const char *model_dir(const opts *o, char *buf, size_t n) {
@@ -209,7 +222,7 @@ static void engine_open(engine *e, const opts *o) {
     char defdir[1024];
     const char *dir = model_dir(o, defdir, sizeof defdir);
     double t0 = qw_time();
-    size_t budget = budget;
+    size_t budget = o->ram_budget;
     if (!budget && !o->force_mmap && (budget = auto_budget(dir)))
         fprintf(stderr, "qwen4: %.1f GB of RAM free, the model is %.1f GB: streaming experts from the SSD within %.1f GB (--ram-budget to change)\n",
                 qw_mem_available() / 1e9, model_bytes(dir) / 1e9, budget / 1e9);
@@ -223,9 +236,12 @@ static void engine_open(engine *e, const opts *o) {
     e->tok = qw_tokenizer_load(path);
     if (!e->tok) QW_DIE("cannot load %s", path);
 
-    qw_ctx_params cp = { o->ctx, o->batch, nth };
+    if (o->mtp_max > 7) QW_DIE("--mtp-max is at most 7");
+    qw_ctx_params cp = { o->ctx, o->batch, nth, o->mtp_max > 0 };
     e->ctx = qw_ctx_new(&e->m, cp);
-    e->logits = qw_alloc(sizeof(float) * (size_t) e->m.hp.n_vocab * (size_t) o->batch);
+    // logits rows: every batch row for kld and dumps; otherwise the last token or an MTP verify (<= 8)
+    const int all_rows = o->dump_dir || !strcmp(o->cmd, "kld");
+    e->logits = qw_alloc(sizeof(float) * (size_t) e->m.hp.n_vocab * (size_t) (all_rows ? o->batch : 8));
 
     // RAM plan: the backbone is mapped (counted here), buffers are counted by qw_alloc; the rest of
     // the budget becomes the expert cache. Without a budget, experts are memory-mapped.
@@ -233,7 +249,7 @@ static void engine_open(engine *e, const opts *o) {
     qw_experts_params xp = { 0, 0, 2, 1, o->io_limit };
     if (budget && !o->force_mmap) {
         const size_t used = qw_allocated_bytes() + e->m.backbone_size;
-        const size_t ngram_cache = 64u << 20;
+        const size_t ngram_cache = 16u << 20;   // ~230k cached 72-byte rows
         const size_t margin = 256u << 20;
         if (used + ngram_cache + margin + (64u << 20) > budget)
             QW_DIE("--ram-budget %.1f GB is too small: the backbone and buffers alone need %.1f GB", budget / 1e9, (used + ngram_cache + margin) / 1e9);
@@ -248,6 +264,19 @@ static void engine_open(engine *e, const opts *o) {
     e->m.experts = qw_experts_open(&e->m, xp);
     e->m.ngram = qw_ngram_open(&e->m, np);
     qw_ctx_set_prefetch(e->ctx, xp.direct && o->prefetch);
+    e->dec = qw_dec_new(e->ctx, &e->m, o->mtp_max, o->mtp_conf, e->logits);
+    // warm start: per model folder, in the user's cache directory
+    e->hot_path[0] = 0;
+    if (xp.direct && getenv("HOME")) {
+        char d[1024];
+        snprintf(d, sizeof d, "%s/.cache/qwen4", getenv("HOME"));
+        mkdir(d, 0755);
+        uint32_t hsh = 2166136261u;
+        for (const char *q = dir; *q; q++) hsh = (hsh ^ (uint8_t) *q) * 16777619u;
+        snprintf(e->hot_path, sizeof e->hot_path, "%s/hot-%08x.bin", d, hsh);
+        const int nw = o->no_warm ? 0 : qw_experts_warm(e->m.experts, e->hot_path);
+        if (nw && o->verbose) fprintf(stderr, "qwen4: warming %d experts from the last run\n", nw);
+    }
     if (o->verbose)
         fprintf(stderr, "qwen4: loaded in %.1fs, kernels %s, %d threads, experts %s (%d cache slots), RAM allocated %.2f GB + backbone %.2f GB\n",
                 qw_time() - t0, qw_k.name, nth, xp.direct ? "direct" : "mmap", qw_experts_get_stats(e->m.experts).slots,
@@ -255,6 +284,8 @@ static void engine_open(engine *e, const opts *o) {
 }
 
 static void engine_close(engine *e) {
+    if (e->hot_path[0]) qw_experts_save_hot(e->m.experts, e->hot_path);
+    qw_dec_free(e->dec);
     qw_experts_close(e->m.experts);
     qw_ngram_close(e->m.ngram);
     qw_ctx_free(e->ctx);
@@ -280,7 +311,7 @@ static char *read_file(const char *path, size_t *len) {
 // process the prompt in batches; returns the last token's logits in e->logits
 static void prefill(engine *e, const opts *o, const int32_t *toks, int n, int dump) {
     const int B = o->batch;
-    uint8_t want[64];
+    uint8_t want[QW_MAX_BATCH];
     for (int i = 0; i < n; i += B) {
         const int m = QW_MIN(B, n - i);
         for (int t = 0; t < m; t++) want[t] = dump ? 1 : (i + t == n - 1);
@@ -318,6 +349,22 @@ static void print_token(engine *e, int32_t t) {
 
 static int is_stop(engine *e, int32_t t) {
     return t == e->m.hp.eos_token || t == qw_token_id(e->tok, "<|endoftext|>");
+}
+
+static int stop_cb(void *ud, int32_t t) { return is_stop(ud, t); }
+
+// one line after every generation: speed, first-token latency, cache, MTP, SSD reads, memory
+static void footer(engine *e, int n_gen, double t_gen, double ttft) {
+    qw_experts_stats xs = qw_experts_get_stats(e->m.experts);
+    qw_dec_stats ds = qw_dec_get_stats(e->dec);
+    char hit[32] = "-", mtp[64] = "MTP off";
+    if (xs.hits + xs.misses) snprintf(hit, sizeof hit, "%.1f%%", 100.0 * xs.hits / (xs.hits + xs.misses));
+    if (ds.rounds)
+        snprintf(mtp, sizeof mtp, "MTP accept %.0f%% (%.2f tok/pass)", 100.0 * ds.accepted / QW_MAX(1, ds.drafted),
+                 (double) ds.emitted / QW_MAX(1, ds.rounds));
+    if (!qw_dec_mtp(e->dec)) snprintf(mtp, sizeof mtp, "MTP off");
+    fprintf(stderr, "[%.2f tok/s | TTFT %.2fs | expert hit %s | %s | SSD %.0f MB/tok | peak RSS %.2f GB]\n",
+            n_gen / QW_MAX(t_gen, 1e-9), ttft, hit, mtp, xs.bytes_read / 1e6 / QW_MAX(1, n_gen), qw_peak_rss() / 1e9);
 }
 
 static int32_t *build_prompt(engine *e, const opts *o, const char *text, int *n_out) {
@@ -370,8 +417,13 @@ static int cmd_run(const opts *o) {
     qw_sampler *smp = qw_sampler_new(o->sp, e.m.hp.n_vocab);
     for (int i = 0; i < n; i++) qw_sampler_accept(smp, toks[i]);
     double t0 = qw_time();
-    prefill(&e, o, toks, n, o->dump_dir != NULL);
+    if (o->dump_dir || o->teacher) prefill(&e, o, toks, n, o->dump_dir != NULL);
+    else if (qw_dec_feed(e.dec, toks, n, o->batch)) QW_DIE("forward failed");
     double t_prompt = qw_time() - t0;
+    if (o->verbose) {
+        fprintf(stderr, "prompt: %d tokens in %.2fs = %.1f tok/s\n", n, t_prompt, n / t_prompt);
+        qw_prof_print(stderr, n);
+    }
     if (o->dump_dir) { dump_write(o->dump_dir); qw_ctx_set_tap(e.ctx, NULL, NULL); qw_ctx_set_route_tap(e.ctx, NULL, NULL); }
 
     if (o->teacher) {
@@ -403,17 +455,25 @@ static int cmd_run(const opts *o) {
     qw_prof_reset();
     struct rusage ru0, ru1;
     getrusage(RUSAGE_SELF, &ru0);
+    qw_experts_reset_stats(e.m.experts);
     t0 = qw_time();
-    for (int i = 0; i < o->n_gen; i++) {
-        int32_t t = qw_sampler_sample(smp, e.logits);
-        gen[ng++] = t;
-        qw_sampler_accept(smp, t);
-        if (!o->no_stream) print_token(&e, t);
-        if (is_stop(&e, t)) break;
-        if (qw_forward(e.ctx, &t, 1, e.logits, NULL)) QW_DIE("forward failed");
+    double ttft = 0;
+    int stopped = 0;
+    while (ng < o->n_gen && !stopped) {
+        int32_t buf[8];
+        const int k = qw_dec_next(e.dec, smp, buf, o->n_gen - ng, stop_cb, &e);
+        if (k < 0) QW_DIE("forward failed");
+        if (!ng) ttft = t_prompt + qw_time() - t0;
+        for (int i = 0; i < k; i++) {
+            gen[ng++] = buf[i];
+            if (!o->no_stream) print_token(&e, buf[i]);
+            if (is_stop(&e, buf[i])) stopped = 1;
+        }
     }
     double t_gen = qw_time() - t0;
     if (!o->no_stream) printf("\n");
+    fflush(stdout);
+    footer(&e, ng, t_gen, ttft);
     if (o->out_tokens) { FILE *f = fopen(o->out_tokens, "wb"); fwrite(gen, 4, (size_t) ng, f); fclose(f); }
     getrusage(RUSAGE_SELF, &ru1);
     if (o->verbose) {
@@ -464,7 +524,7 @@ static int cmd_chat(const opts *o) {
         if (!fgets(line, sizeof line, stdin)) break;
         line[strcspn(line, "\n")] = 0;
         if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
-        if (!strcmp(line, "/reset")) { qw_ctx_reset(e.ctx); first = 1; continue; }
+        if (!strcmp(line, "/reset")) { qw_ctx_reset(e.ctx); qw_dec_reset(e.dec); first = 1; continue; }
         if (!line[0]) continue;
         char *buf = malloc(strlen(line) + 1024);
         if (first) {
@@ -482,24 +542,30 @@ static int cmd_chat(const opts *o) {
         free(buf);
         if (qw_ctx_pos(e.ctx) + n + 64 > o->ctx) { fprintf(stderr, "[context full: /reset]\n"); free(toks); continue; }
         double t0 = qw_time();
-        prefill(&e, o, toks, n, 0);
+        for (int i = 0; i < n; i++) qw_sampler_accept(smp, toks[i]);
+        if (qw_dec_feed(e.dec, toks, n, o->batch)) QW_DIE("forward failed");
         double tp = qw_time() - t0;
         free(toks);
-        int ng = 0;
+        qw_experts_reset_stats(e.m.experts);
+        qw_dec_reset_stats(e.dec);
+        int ng = 0, stopped = 0;
+        double ttft = 0;
         t0 = qw_time();
-        while (qw_ctx_pos(e.ctx) < o->ctx - 1) {
-            int32_t t = qw_sampler_sample(smp, e.logits);
-            qw_sampler_accept(smp, t);
-            ng++;
-            if (is_stop(&e, t)) {   // keep <|im_end|> in the context so the next turn follows the template
-                if (qw_forward(e.ctx, &t, 1, e.logits, NULL)) QW_DIE("forward failed");
-                break;
+        // the end-of-turn token stays pending: the next turn's feed puts it in the context first
+        while (!stopped && qw_ctx_pos(e.ctx) + 9 < o->ctx) {
+            int32_t buf[8];
+            const int k = qw_dec_next(e.dec, smp, buf, 8, stop_cb, &e);
+            if (k < 0) QW_DIE("forward failed");
+            if (!ng) ttft = tp + qw_time() - t0;
+            for (int i = 0; i < k; i++) {
+                ng++;
+                if (is_stop(&e, buf[i])) { stopped = 1; break; }
+                print_token(&e, buf[i]);
             }
-            print_token(&e, t);
-            if (qw_forward(e.ctx, &t, 1, e.logits, NULL)) QW_DIE("forward failed");
         }
-        if (o->verbose) print_stats(&e, n, tp, ng, qw_time() - t0);
         printf("\n");
+        fflush(stdout);
+        footer(&e, ng, qw_time() - t0, ttft);
     }
     qw_sampler_free(smp);
     engine_close(&e);
@@ -519,24 +585,42 @@ static int cmd_bench(const opts *o_in) {
     int n = qw_tokenize(e.tok, text, 1, toks, cap);
     const int n_prompt = QW_MIN(512, n);
     const int n_gen = o.n_gen > 0 && o.n_gen < 512 ? o.n_gen : 256;
-    double t0 = qw_time();
-    prefill(&e, &o, toks, n_prompt, 0);
-    double tp = qw_time() - t0;
     qw_experts_reset_stats(e.m.experts);
+    qw_experts_stats xs0 = qw_experts_get_stats(e.m.experts);
+    double t0 = qw_time();
+    if (qw_dec_feed(e.dec, toks, n_prompt, o.batch)) QW_DIE("forward failed");
+    double tp = qw_time() - t0;
+    xs0 = qw_experts_get_stats(e.m.experts);
+    qw_experts_reset_stats(e.m.experts);
+    // generation: greedy, never stops early, the same tokens with or without MTP
+    qw_sampler_params gp = { 0 };
+    gp.repeat_penalty = 1.0f;
+    qw_sampler *smp = qw_sampler_new(gp, e.m.hp.n_vocab);
+    int32_t *gen = malloc(sizeof(int32_t) * (size_t) n_gen);
+    int ng = 0;
     double tf = 0;
     t0 = qw_time();
-    int32_t t = qw_argmax(e.logits, e.m.hp.n_vocab);
-    for (int i = 0; i < n_gen; i++) {
-        if (qw_forward(e.ctx, &t, 1, e.logits, NULL)) QW_DIE("forward failed");
-        if (i == 0) tf = qw_time() - t0;
-        t = qw_argmax(e.logits, e.m.hp.n_vocab);
+    while (ng < n_gen) {
+        int32_t buf[8];
+        const int k = qw_dec_next(e.dec, smp, buf, n_gen - ng, NULL, NULL);
+        if (k < 0) QW_DIE("forward failed");
+        if (!ng) tf = qw_time() - t0;
+        for (int i = 0; i < k; i++) gen[ng++] = buf[i];
     }
     double tg = qw_time() - t0;
     qw_experts_stats xs = qw_experts_get_stats(e.m.experts);
-    printf("prompt_tokens=%d prompt_tps=%.2f gen_tokens=%d gen_tps=%.2f ttft_s=%.3f peak_rss_gb=%.2f expert_hit=%.3f ssd_mb_per_tok=%.1f prefetch_useful=%.3f\n",
+    qw_dec_stats ds = qw_dec_get_stats(e.dec);
+    if (o.out_tokens) { FILE *f = fopen(o.out_tokens, "wb"); fwrite(gen, 4, (size_t) ng, f); fclose(f); }
+    printf("prompt_tokens=%d prompt_tps=%.2f gen_tokens=%d gen_tps=%.2f ttft_s=%.3f peak_rss_gb=%.2f expert_hit=%.3f "
+           "ssd_mb_per_tok=%.1f prefetch_useful=%.3f mtp_accept=%.3f tok_per_pass=%.2f prompt_ssd_mb_per_tok=%.1f\n",
            n_prompt, n_prompt / tp, n_gen, n_gen / tg, tp + tf, qw_peak_rss() / 1e9,
            (double) xs.hits / QW_MAX(1, xs.hits + xs.misses), xs.bytes_read / 1e6 / n_gen,
-           (double) xs.prefetch_used / QW_MAX(1, xs.prefetch_issued));
+           (double) xs.prefetch_used / QW_MAX(1, xs.prefetch_issued),
+           ds.drafted ? (double) ds.accepted / ds.drafted : 0.0, (double) ds.emitted / QW_MAX(1, ds.rounds),
+           xs0.bytes_read / 1e6 / n_prompt);
+    footer(&e, ng, tg, tp + tf);
+    qw_sampler_free(smp);
+    free(gen);
     free(text); free(toks);
     engine_close(&e);
     return 0;
@@ -609,7 +693,7 @@ static int cmd_kld(const opts *o_in) {
     float *klds = malloc(sizeof(float) * (size_t) chunks * nscore);
     kld_acc k = { 0 };
     const int B = o.batch;
-    uint8_t want[64];
+    uint8_t want[QW_MAX_BATCH];
     double t0 = qw_time();
     for (int c = 0; c < chunks; c++) {
         if (fread(base, sizeof(uint16_t), nvb * (size_t) nscore, f) != nvb * (size_t) nscore) QW_DIE("short read in chunk %d", c);
@@ -617,7 +701,7 @@ static int cmd_kld(const opts *o_in) {
         const int32_t *tk = tokens + (size_t) c * n_ctx;
         for (int i = 0; i < (int) n_ctx; i += B) {
             const int m = QW_MIN(B, (int) n_ctx - i);
-            int32_t batch[64];
+            int32_t batch[QW_MAX_BATCH];
             memcpy(batch, tk + i, sizeof(int32_t) * (size_t) m);
             if (i == 0 && o.bos >= 0) batch[0] = o.bos;
             int n_out = 0;

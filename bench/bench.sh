@@ -7,7 +7,8 @@
 #   RAM_CAPS: e.g. 8G 16G (engine only; "none" = no budget). Default: 8G 16G.
 #   env: PACKED (~/packed), GGUF (llama.cpp model), THREADS (all cores), IO_LIMIT (e.g. 500M),
 #        MACHINE (label, default hostname), DISK (label), CPUSET (e.g. 0-3, uses taskset),
-#        ENGINE_ARGS (extra qwen4 flags, e.g. --no-prefetch), NOTE (free text for the notes column)
+#        ENGINE_ARGS (extra qwen4 flags, e.g. --mtp), NOTE (free text for the notes column),
+#        WARM=1 (allow the warm start; by default runs are cold: --no-warm)
 #
 # Memory bandwidth cannot be throttled and llama.cpp has no RAM budget, so llama.cpp rows are
 # "none" (unlimited) unless run on a real machine with that much RAM.
@@ -36,11 +37,16 @@ if [ "$WHAT" = engine ] || [ "$WHAT" = both ]; then
     args=(-m "$PACKED" -t "$THREADS")
     [ "$cap" != none ] && args+=(--ram-budget "$cap")
     [ -n "${IO_LIMIT:-}" ] && args+=(--io-limit "$IO_LIMIT")
+    [ "${WARM:-0}" = 1 ] || args+=(--no-warm)
     # shellcheck disable=SC2206
     [ -n "${ENGINE_ARGS:-}" ] && args+=($ENGINE_ARGS)
     r=$("${PIN[@]}" ./qwen4 bench "${args[@]}" | tail -1)
     get() { echo "$r" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
-    row "$cap" "qwen4,$(get prompt_tps),$(get gen_tps),$(get ttft_s),$(get peak_rss_gb),$(get ssd_mb_per_tok),$(get expert_hit),,,prefetch_useful=$(get prefetch_useful)${NOTE:+ $NOTE}"
+    mtp=$(get mtp_accept); [ "$mtp" = 0.000 ] && mtp=
+    notes="${ENGINE_ARGS:-}${mtp:+ tok/pass=$(get tok_per_pass)}"
+    [ "$(get prefetch_useful)" != 0.000 ] && notes="$notes prefetch_useful=$(get prefetch_useful)"
+    notes="$notes prompt_ssd_mb/tok=$(get prompt_ssd_mb_per_tok)${NOTE:+ $NOTE}"
+    row "$cap" "qwen4,$(get prompt_tps),$(get gen_tps),$(get ttft_s),$(get peak_rss_gb),$(get ssd_mb_per_tok),$(get expert_hit),$mtp,,\"${notes# }\""
   done
 fi
 

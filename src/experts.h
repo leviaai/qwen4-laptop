@@ -18,7 +18,7 @@ typedef struct {
 } qw_experts_params;
 
 typedef struct {
-    uint64_t hits, misses, prefetch_issued, prefetch_used, bytes_read;
+    uint64_t hits, misses, prefetch_issued, prefetch_used, bytes_read, warm_issued;
     double   wait_s;
     int      slots;
 } qw_experts_stats;
@@ -36,6 +36,20 @@ const uint8_t *qw_experts_get(qw_experts *x, int layer, int id);
 // Like get, but returns NULL instead of blocking if the blob is not ready yet.
 const uint8_t *qw_experts_try(qw_experts *x, int layer, int id);
 void qw_experts_release(qw_experts *x, int layer);
+
+// Prefill streaming. cached: is the expert in RAM now. request_bypass: pin the given experts; misses
+// load (in the order given) into the bypass ring, never evicting cached experts; at most
+// bypass_free() misses may be requested at a time. unpin: release one expert pinned this way.
+int  qw_experts_cached(qw_experts *x, int layer, int id);
+int  qw_experts_direct(const qw_experts *x);       // 1: experts stream from the SSD (direct mode)
+int  qw_experts_bypass_free(qw_experts *x);
+void qw_experts_request_bypass(qw_experts *x, int layer, const int *ids, int n);
+void qw_experts_unpin(qw_experts *x, int layer, int id);
+
+// Warm start: save the hottest experts (up to the cache size) at exit; reload them at startup in file
+// order at the lowest I/O priority. Return the number of experts written / queued.
+int qw_experts_save_hot(qw_experts *x, const char *path);
+int qw_experts_warm(qw_experts *x, const char *path);
 
 qw_experts_stats qw_experts_get_stats(qw_experts *x);
 void qw_experts_reset_stats(qw_experts *x);

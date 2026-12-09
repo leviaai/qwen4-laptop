@@ -76,6 +76,38 @@ static void test_dot(int type, int n) {
     free(w); free(x); free(wf); free(xf); free(xq);
 }
 
+// multi-token dot: one weight row against 1-4 activation rows must equal single dots bit for bit
+// (batched prefill and MTP verification rely on it)
+static void test_dotn(int type, int n) {
+    qw_kernels av;
+    qw_kernels_init_avx2(&av);
+    if (!av.dotn[type]) return;
+    const int vt = qw_vec_dot_type(type);
+    const size_t qb = qw_row_bytes(vt, n);
+    void *w = malloc(qw_row_bytes(type, n));
+    float *x = malloc(n * sizeof(float));
+    uint8_t *xq = malloc(4 * qb + 64);
+    int bad = 0;
+    for (int trial = 0; trial < 100; trial++) {
+        random_blocks(type, w, n);
+        qw_k = av;
+        const void *xs[4];
+        for (int k = 0; k < 4; k++) {
+            for (int i = 0; i < n; i++) x[i] = rndf() * (float) (1 + 30 * (trial % 3 == 0) * (k + 1));
+            qw_quantize_act(vt, x, xq + k * qb, n);
+            xs[k] = xq + k * qb;
+        }
+        for (int nx = 1; nx <= 4; nx++) {
+            float out[4];
+            av.dotn[type](n, w, xs, nx, out);
+            for (int k = 0; k < nx; k++) { const float r = av.dot[type](n, w, xs[k]); bad += memcmp(&r, &out[k], 4) != 0; }
+        }
+    }
+    printf("  dotn %-7s n=%-5d nx=1..4 vs dot  %s\n", qw_type_name(type), n, bad ? "NOT bit-identical" : "bit-identical  ok");
+    failures += bad != 0;
+    free(w); free(x); free(xq);
+}
+
 static void test_quant(int vt, int n) {
     qw_kernels sc, av;
     qw_kernels_init_scalar(&sc);
@@ -154,7 +186,15 @@ static void test_elementwise(void) {
         bad += memcmp(&a, &b, 4) != 0;
     }
     printf("  dot F32 scalar vs AVX2  %s\n", bad ? "NOT bit-identical" : "bit-identical  ok");
-    failures += bad != 0;
+    failures += bad != 0; bad = 0;
+    {
+        static qw_f16 h[N];
+        for (int i = 0; i < N; i++) { h[i] = qw_f32_to_f16(g[i]); y1[i] = y2[i] = x[i]; }
+        sc.axpy_f16(N, y1, h, 0.37f); av.axpy_f16(N, y2, h, 0.37f);
+        for (int i = 0; i < N; i++) bad += memcmp(&y1[i], &y2[i], 4) != 0;
+        printf("  axpy f16 n=%d  %s\n", N, bad ? "NOT bit-identical" : "bit-identical  ok");
+        failures += bad != 0;
+    }
 }
 
 int main(void) {
@@ -167,6 +207,7 @@ int main(void) {
     const int sizes[] = { 256, 512, 2048, 4096 };
     for (size_t t = 0; t < sizeof types / sizeof types[0]; t++)
         for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) test_dot(types[t], sizes[s]);
+    for (size_t t = 0; t < sizeof types / sizeof types[0]; t++) { test_dotn(types[t], 256); test_dotn(types[t], 2048); }
     test_elementwise();
     printf(failures ? "FAILED (%d)\n" : "all kernel tests passed\n", failures);
     return failures != 0;

@@ -454,12 +454,16 @@ void qw_dequant_row(int type, const void *src, float *y, int n) {
 static void silu_scalar(int n, float *y, const float *x);
 static void swiglu_scalar(int n, float *y, const float *x, const float *g);
 static double softmax_exp_scalar(int n, float *y, const float *x, float max);
+static void axpy_f16_scalar(int n, float *y, const qw_f16 *x, float a) {
+    for (int i = 0; i < n; i++) y[i] = fmaf(a, qw_f16_to_f32(x[i]), y[i]);
+}
 
 void qw_kernels_init_scalar(qw_kernels *k) {
     memset(k, 0, sizeof(*k));
     k->silu = silu_scalar;
     k->swiglu = swiglu_scalar;
     k->softmax_exp = softmax_exp_scalar;
+    k->axpy_f16 = axpy_f16_scalar;
     k->name = "scalar";
     k->dot[QW_F32] = dot_f32;
     k->dot[QW_F16] = dot_f16;

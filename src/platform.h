@@ -19,6 +19,9 @@ int64_t  qw_file_size(qw_file *f);
 int      qw_file_read(qw_file *f, void *buf, size_t size, int64_t offset);
 const void *qw_mmap(const char *path, size_t *size);   // read-only mapping of a whole file
 void     qw_munmap(const void *p, size_t size);
+// read a whole file into anonymous (huge-page) memory: resident, never paged back to the file
+const void *qw_load_anon(const char *path, size_t *size);
+void     qw_unload_anon(const void *p, size_t size);
 int      qw_path_exists(const char *path);
 
 // ---- threads

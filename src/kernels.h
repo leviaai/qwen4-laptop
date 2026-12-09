@@ -18,9 +18,18 @@ typedef struct {
     void (*silu)(int n, float *y, const float *x);                    // y = x * sigmoid(x)
     void (*swiglu)(int n, float *y, const float *x, const float *g);  // y = silu(x) * g
     double (*softmax_exp)(int n, float *y, const float *x, float max);// y = exp(x - max); returns the sum
+    void (*axpy_f16)(int n, float *y, const qw_f16 *x, float a);      // y += a * x (fused multiply-add)
+    // out[k] = dot(w, x[k]) for k < nx <= 4, bit-identical to dot; NULL: use qw_dotn's loop
+    void (*dotn[QW_NTYPES])(int n, const void *w, const void *const *x, int nx, float *out);
 } qw_kernels;
 
 extern qw_kernels qw_k;   // the active table
+
+// one weight row against up to 4 activation rows (falls back to single dots)
+static inline void qw_dotn(int type, int n, const void *w, const void *const *x, int nx, float *out) {
+    if (qw_k.dotn[type]) qw_k.dotn[type](n, w, x, nx, out);
+    else for (int k = 0; k < nx; k++) out[k] = qw_k.dot[type](n, w, x[k]);
+}
 
 void qw_kernels_init_scalar(qw_kernels *k);
 void qw_kernels_init_avx2(qw_kernels *k);    // only call when CPUID reports AVX2 + FMA + F16C

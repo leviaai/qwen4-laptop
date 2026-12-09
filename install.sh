@@ -15,8 +15,17 @@
 #   QWEN4_REPO        GitHub repo (default leviaai/qwen4-laptop)
 #   QWEN4_BIN         use this local binary instead of downloading one
 #   QWEN4_MODEL_REPO  Hugging Face repo holding a packed model folder (skips the repack)
-#   QWEN4_KEEP_GGUF=1 keep the downloaded GGUF after repacking
+#   QWEN4_KEEP_GGUF=1 keep the downloaded GGUF after repacking (same as --keep-gguf)
+#
+# Options (curl ... | bash -s -- --keep-gguf):  --keep-gguf  keep the GGUF after a successful repack
 set -euo pipefail
+for arg in "$@"; do
+  case "$arg" in
+    --keep-gguf) QWEN4_KEEP_GGUF=1 ;;
+    -h|--help) sed -n '2,24p' "$0" 2>/dev/null || true; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 1 ;;
+  esac
+done
 
 QWEN4_HOME=${QWEN4_HOME:-$HOME/.qwen4}
 VERSION=${QWEN4_VERSION:-v0.9.0}
@@ -49,7 +58,9 @@ echo "  RAM   ${mem_gb} GB"
 
 mkdir -p "$QWEN4_HOME/bin" "$QWEN4_HOME/model"
 free_gb=$(df -Pk "$QWEN4_HOME" | awk 'NR==2 {print int($4 / 1024 / 1024)}')
+# peak use: packed download ~35 GB; repack path: 36 GB GGUF + 35 GB packed before the GGUF is deleted
 need_gb=$([ -n "${QWEN4_MODEL_REPO:-}" ] && echo 40 || echo 75)
+[ -n "${QWEN4_MODEL_REPO:-}" ] || [ "${QWEN4_KEEP_GGUF:-0}" != 1 ] || need_gb=75
 have_model=$([ -f "$QWEN4_HOME/model/manifest.json" ] && echo 1 || echo 0)
 echo "  Disk  ${free_gb} GB free at $QWEN4_HOME"
 if [ "$have_model" = 0 ] && [ "$free_gb" -lt "$need_gb" ]; then
@@ -142,9 +153,11 @@ else
     echo "$sha  $GG/$name" | sha256sum -c --quiet - || { rm -f "$GG/$name"; die "$name is corrupt and was deleted; run the installer again"; }
   done
   say "Repacking for qwen4 (a few minutes)"
-  python3 "$SRC/repack.py" "$GG/$GGUF1" "$GG/$GGUF2" "$MODEL.tmp"
+  rm -rf "$MODEL.tmp"
+  python3 "$SRC/repack.py" "$GG/$GGUF1" "$GG/$GGUF2" "$MODEL.tmp" || die "repack failed; the GGUF is kept in $GG"
   rm -rf "$MODEL" && mv "$MODEL.tmp" "$MODEL"
-  [ "${QWEN4_KEEP_GGUF:-0}" = 1 ] || rm -rf "$GG"
+  # only after the checksums and the repack succeeded
+  if [ "${QWEN4_KEEP_GGUF:-0}" = 1 ]; then echo "  kept the GGUF in $GG"; else rm -rf "$GG"; echo "  deleted the downloaded GGUF"; fi
 fi
 
 # ------------------------------------------------------------------ 4. check and finish

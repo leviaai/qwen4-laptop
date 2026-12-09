@@ -1,6 +1,6 @@
 # qwen4-laptop engine (Linux). Windows builds use CMakeLists.txt.
 CC      ?= gcc
-BASE    := -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -fno-fast-math
+BASE    := -std=c11 -O2 -g -Wall -Wextra -Winit-self -Wuninitialized -Wno-unused-parameter -D_GNU_SOURCE -fno-fast-math
 PLAIN   := $(BASE) -march=x86-64 -mtune=generic
 # code that only runs after the CPU check may use AVX2; never AVX-512
 V3      := $(BASE) -march=x86-64-v3 -mno-avx512f
@@ -11,7 +11,7 @@ B := build
 PLAIN_SRC := src/main.c src/cpu.c src/platform_linux.c src/kernels_scalar.c
 # everything else assumes AVX2 is present
 V3_SRC    := src/kernels_avx2.c src/json.c src/loader.c src/model.c src/tokenizer.c src/sampler.c \
-             src/experts.c src/ngram.c
+             src/experts.c src/ngram.c src/decode.c
 
 PLAIN_OBJ := $(PLAIN_SRC:src/%.c=$(B)/%.o)
 V3_OBJ    := $(V3_SRC:src/%.c=$(B)/%.o)

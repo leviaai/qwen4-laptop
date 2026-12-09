@@ -34,6 +34,8 @@ void *qw_alloc(size_t n) {
     void *p = NULL;
     // 4 KB aligned so any buffer can take O_DIRECT reads; the header page keeps the size for qw_free
     if (posix_memalign(&p, QW_ALLOC_ALIGN, n + QW_ALLOC_ALIGN)) QW_DIE("out of memory allocating %zu bytes", n);
+    // big buffers (the expert cache) get huge pages before they are touched
+    if (n >= (64u << 20)) madvise((void *) (((uintptr_t) p + (2u << 20) - 1) & ~(uintptr_t) ((2u << 20) - 1)), n - (2u << 20), MADV_HUGEPAGE);
     memset(p, 0, n + QW_ALLOC_ALIGN);
     *(size_t *) p = n;
     return (char *) p + QW_ALLOC_ALIGN;
@@ -125,6 +127,39 @@ const void *qw_mmap(const char *path, size_t *size) {
 }
 
 void qw_munmap(const void *p, size_t size) { munmap((void *) p, size); }
+
+// Read a whole file into anonymous memory backed by transparent huge pages where the kernel allows.
+// Unlike a file mapping, the pages cannot be dropped and faulted back in from disk under memory
+// pressure, and 2 MB pages cut TLB misses when the weights are streamed for every token.
+#define HUGE_2M (2u << 20)
+const void *qw_load_anon(const char *path, size_t *size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    fstat(fd, &st);
+    const size_t n = (size_t) st.st_size, cap = (n + HUGE_2M - 1) / HUGE_2M * HUGE_2M;
+    // over-allocate by 2 MB to place the data on a 2 MB boundary
+    char *raw = mmap(NULL, cap + HUGE_2M, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { close(fd); return NULL; }
+    char *p = (char *) (((uintptr_t) raw + HUGE_2M - 1) & ~(uintptr_t) (HUGE_2M - 1));
+    if (p > raw) munmap(raw, (size_t) (p - raw));
+    const size_t tail = (size_t) (raw + cap + HUGE_2M - (p + cap));
+    if (tail) munmap(p + cap, tail);
+    madvise(p, cap, MADV_HUGEPAGE);
+    for (size_t off = 0; off < n;) {
+        const ssize_t r = pread(fd, p + off, QW_MIN(n - off, (size_t) 64 << 20), (off_t) off);
+        if (r <= 0) { close(fd); munmap(p, cap); return NULL; }
+        off += (size_t) r;
+    }
+    close(fd);
+    mprotect(p, cap, PROT_READ);
+    *size = n;
+    return p;
+}
+
+void qw_unload_anon(const void *p, size_t size) {
+    munmap((void *) p, (size + HUGE_2M - 1) / HUGE_2M * HUGE_2M);
+}
 
 int qw_path_exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
 

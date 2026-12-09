@@ -12,7 +12,7 @@
 #include "platform.h"
 
 #define AGE_TOKENS 128
-#define TRANSIENT_SLOTS 24
+#define TRANSIENT_SLOTS 48   // bypass ring: misses that may not evict, and prefill streaming (2 x 24)
 #define MAX_JOBS 4096
 
 enum { S_EMPTY, S_LOADING, S_READY };
@@ -176,16 +176,17 @@ static int pick_slot(qw_experts *x, int key, int for_prefetch) {
     QW_DIE("expert cache: no free slot (cache too small for one layer?)");
 }
 
+// prio 1: request, 0: prefetch, -1: startup warm-up
 static void start_load(qw_experts *x, int layer, int id, int prio) {
     const int key = key_of(x, layer, id);
     if (x->where[key] >= 0) return;
-    int s = pick_slot(x, key, prio == 0);
+    int s = pick_slot(x, key, prio <= 0);
     if (s < 0) return;
     slot *sl = &x->slots[s];
     if (sl->key >= 0) x->where[sl->key] = -1;
     sl->key = key;
     sl->state = S_LOADING;
-    sl->prefetched = prio == 0;
+    sl->prefetched = prio == 0;   // warm-up loads (-1) are kept like normal ones
     x->where[key] = s;
     if (x->job_count >= MAX_JOBS) QW_DIE("expert io queue overflow");
     const qw_layer *L = &x->m->layers[layer];
@@ -196,7 +197,17 @@ static void start_load(qw_experts *x, int layer, int id, int prio) {
     j->prio = prio;
     x->job_count++;
     if (prio == 0) x->st.prefetch_issued++;
+    if (prio < 0) x->st.warm_issued++;
     qw_cond_broadcast(x->cv_job);
+}
+
+// a queued prefetch or warm-up load that is now needed moves up to request priority (lock held)
+static void bump(qw_experts *x, int s) {
+    if (x->slots[s].state != S_LOADING) return;
+    for (int i = 0; i < x->job_count; i++) {
+        job *j = &x->jobs[(x->job_head + i) % MAX_JOBS];
+        if (j->slot == s && j->prio < 1) { j->prio = 1; return; }
+    }
 }
 
 static void age_counts(qw_experts *x) {
@@ -214,6 +225,7 @@ void qw_experts_request(qw_experts *x, int layer, const int *ids, int n) {
         if (s >= 0) {
             x->st.hits++;
             if (x->slots[s].prefetched) { x->slots[s].prefetched = 0; x->st.prefetch_used++; }
+            bump(x, s);
         } else {
             x->st.misses++;
             start_load(x, layer, ids[i], 1);
@@ -274,6 +286,131 @@ void qw_experts_release(qw_experts *x, int layer) {
     }
     x->n_pinned[layer] = 0;
     qw_mutex_unlock(x->mu);
+}
+
+// ---- prefill streaming: cached experts run at once; misses go through the bypass ring only, so a long
+// prompt cannot push the experts that decoding keeps using out of the cache.
+
+int qw_experts_cached(qw_experts *x, int layer, int id) {
+    if (x->map) return 1;
+    qw_mutex_lock(x->mu);
+    const int r = x->where[key_of(x, layer, id)] >= 0;
+    qw_mutex_unlock(x->mu);
+    return r;
+}
+
+int qw_experts_direct(const qw_experts *x) { return x->map == NULL; }
+
+// bypass-ring slots that can take a load now (not pinned, not loading)
+int qw_experts_bypass_free(qw_experts *x) {
+    if (x->map) return 1 << 20;
+    int n = 0;
+    qw_mutex_lock(x->mu);
+    for (int s = x->n_cached; s < x->n_slots; s++) n += !x->slots[s].pins && x->slots[s].state != S_LOADING;
+    qw_mutex_unlock(x->mu);
+    return n;
+}
+
+void qw_experts_request_bypass(qw_experts *x, int layer, const int *ids, int n) {
+    if (x->map) return;
+    qw_mutex_lock(x->mu);
+    for (int i = 0; i < n; i++) {
+        const int key = key_of(x, layer, ids[i]);
+        x->count[key] += 1.0f;   // once per batch, however many prompt tokens use it
+        int s = x->where[key];
+        if (s >= 0) {
+            x->st.hits++;
+            bump(x, s);
+        } else {
+            x->st.misses++;
+            for (int tries = 0; tries <= TRANSIENT_SLOTS; tries++) {
+                s = x->n_cached + x->transient_next;
+                x->transient_next = (x->transient_next + 1) % TRANSIENT_SLOTS;
+                if (!x->slots[s].pins && x->slots[s].state != S_LOADING) break;
+                s = -1;
+            }
+            if (s < 0) QW_DIE("expert bypass ring full (request at most %d misses at a time)", TRANSIENT_SLOTS);
+            slot *sl = &x->slots[s];
+            if (sl->key >= 0) x->where[sl->key] = -1;
+            sl->key = key; sl->state = S_LOADING; sl->prefetched = 0;
+            x->where[key] = s;
+            const qw_layer *L = &x->m->layers[layer];
+            job *j = &x->jobs[(x->job_head + x->job_count) % MAX_JOBS];
+            j->slot = s;
+            j->off = L->ex_offset + (int64_t) ids[i] * (int64_t) L->ex_blob;
+            j->size = L->ex_blob;
+            j->prio = 1;
+            x->job_count++;
+        }
+        x->slots[s].pins++;
+    }
+    qw_cond_broadcast(x->cv_job);
+    qw_mutex_unlock(x->mu);
+}
+
+void qw_experts_unpin(qw_experts *x, int layer, int id) {
+    if (x->map) return;
+    qw_mutex_lock(x->mu);
+    const int s = x->where[key_of(x, layer, id)];
+    if (s >= 0 && x->slots[s].pins > 0) x->slots[s].pins--;
+    qw_mutex_unlock(x->mu);
+}
+
+// ---- warm start: the hottest experts of the last run, saved at exit and reloaded at startup
+
+#define HOT_MAGIC 0x31544f48u   // "HOT1"
+
+int qw_experts_save_hot(qw_experts *x, const char *path) {
+    if (x->map || !x->n_cached) return 0;
+    const int nkeys = x->n_layers * x->n_expert;
+    int n = 0;
+    int *keys = malloc(sizeof(int) * (size_t) nkeys);
+    for (int k = 0; k < nkeys; k++) if (x->count[k] > 0) keys[n++] = k;
+    // top n_cached by count (selection by repeated threshold would be faster; this runs once at exit)
+    for (int i = 0; i < n && i < x->n_cached; i++) {
+        int b = i;
+        for (int j = i + 1; j < n; j++) if (x->count[keys[j]] > x->count[keys[b]]) b = j;
+        int t = keys[i]; keys[i] = keys[b]; keys[b] = t;
+    }
+    n = QW_MIN(n, x->n_cached);
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(keys); return -1; }
+    const uint32_t hdr[3] = { HOT_MAGIC, (uint32_t) nkeys, (uint32_t) n };
+    fwrite(hdr, sizeof hdr, 1, f);
+    for (int i = 0; i < n; i++) { fwrite(&keys[i], 4, 1, f); fwrite(&x->count[keys[i]], 4, 1, f); }
+    fclose(f);
+    free(keys);
+    return n;
+}
+
+static int cmp_int(const void *a, const void *b) { return *(const int *) a - *(const int *) b; }
+
+int qw_experts_warm(qw_experts *x, const char *path) {
+    if (x->map || !x->n_cached) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint32_t hdr[3];
+    const int nkeys = x->n_layers * x->n_expert;
+    if (fread(hdr, sizeof hdr, 1, f) != 1 || hdr[0] != HOT_MAGIC || hdr[1] != (uint32_t) nkeys) { fclose(f); return 0; }
+    // no more than the cache holds, and leave queue room for real requests
+    const int n = (int) QW_MIN(hdr[2], (uint32_t) QW_MIN(x->n_cached, MAX_JOBS - 1024));
+    int *keys = malloc(sizeof(int) * (size_t) QW_MAX(n, 1));
+    int m = 0;
+    qw_mutex_lock(x->mu);
+    for (int i = 0; i < n; i++) {
+        int k; float cnt;
+        if (fread(&k, 4, 1, f) != 1 || fread(&cnt, 4, 1, f) != 1) break;
+        if (k < 0 || k >= nkeys) continue;
+        x->count[k] = cnt;
+        keys[m++] = k;
+    }
+    // ascending key = ascending file offset: one sequential sweep through experts.bin
+    qsort(keys, (size_t) m, sizeof(int), cmp_int);
+    for (int i = 0; i < m; i++) start_load(x, keys[i] / x->n_expert, keys[i] % x->n_expert, -1);
+    qw_mutex_unlock(x->mu);
+    fclose(f);
+    free(keys);
+    return m;
 }
 
 qw_experts_stats qw_experts_get_stats(qw_experts *x) { return x->st; }
