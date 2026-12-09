@@ -8,3 +8,4 @@ __pycache__/
 packed/
 dumps/
 tune.json
+dist/

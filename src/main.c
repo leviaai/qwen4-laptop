@@ -10,6 +10,8 @@
 //                    --out-tokens FILE (write generated ids), --mmap, --scalar
 #include <math.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include "common.h"
 #include "cpu.h"
 #include "experts.h"
@@ -22,7 +24,7 @@
 
 typedef struct {
     const char *cmd, *model_dir, *prompt, *prompt_file, *tokens_file, *dump_dir, *out_tokens, *system, *effort, *teacher, *kld_base;
-    int n_gen, threads, ctx, raw, force_mmap, scalar, verbose, batch, no_stream, kld_chunks, bos, no_prefetch;
+    int n_gen, threads, ctx, raw, force_mmap, scalar, verbose, batch, no_stream, kld_chunks, bos, prefetch;
     size_t ram_budget;
     double io_limit;
     qw_sampler_params sp;
@@ -41,7 +43,7 @@ static size_t parse_size(const char *s) {
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: qwen4 [run|chat|bench|tokenize] [options]\n"
+        "usage: qwen4 [run|chat|bench|doctor|tokenize|kld] [options]\n"
         "  -m DIR            packed model folder (default: $QWEN4_MODEL or ~/.qwen4/model)\n"
         "  -p TEXT           prompt;  -f FILE  prompt from a file\n"
         "  -n N              tokens to generate (default 512)\n"
@@ -52,7 +54,7 @@ static void usage(void) {
         "  -t N              threads (default: one per physical core)\n"
         "  --ram-budget SIZE cap all RAM the engine allocates (e.g. 8G); experts beyond it stream from the SSD\n"
         "  --io-limit RATE   cap SSD read speed (e.g. 500M) to simulate slower disks\n"
-        "  --no-prefetch     do not read the next layer's predicted experts early\n"
+        "  --prefetch        read the next layer's predicted experts early (off by default: slower on the SSDs measured so far)\n"
         "  --ctx N           context length (default 8192, max 32768)\n");
     exit(1);
 }
@@ -102,7 +104,8 @@ static void parse(opts *o, int argc, char **argv) {
         else if (!strcmp(a, "--chunks")) o->kld_chunks = atoi(NEXT());
         else if (!strcmp(a, "--bos")) o->bos = atoi(NEXT());
         else if (!strcmp(a, "--mmap")) o->force_mmap = 1;
-        else if (!strcmp(a, "--no-prefetch")) o->no_prefetch = 1;
+        else if (!strcmp(a, "--no-prefetch")) o->prefetch = 0;
+        else if (!strcmp(a, "--prefetch")) o->prefetch = 1;
         else if (!strcmp(a, "--scalar")) o->scalar = 1;
         else if (!strcmp(a, "--batch")) o->batch = atoi(NEXT());
         else if (!strcmp(a, "--no-stream")) o->no_stream = 1;
@@ -176,12 +179,40 @@ typedef struct {
     float *logits;
 } engine;
 
-static void engine_open(engine *e, const opts *o) {
+static const char *model_dir(const opts *o, char *buf, size_t n) {
     const char *dir = o->model_dir ? o->model_dir : getenv("QWEN4_MODEL");
+    if (!dir) { snprintf(buf, n, "%s/.qwen4/model", getenv("HOME") ? getenv("HOME") : "."); dir = buf; }
+    return dir;
+}
+
+static size_t file_size(const char *dir, const char *name) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    struct stat st;
+    return stat(p, &st) ? 0 : (size_t) st.st_size;
+}
+
+static size_t model_bytes(const char *dir) {
+    return file_size(dir, "backbone.bin") + file_size(dir, "experts.bin") + file_size(dir, "ngram.bin");
+}
+
+// Without --ram-budget: keep everything memory-mapped when the whole model fits in free RAM with room
+// to spare, otherwise stream experts and n-gram rows from the SSD within what is free (minus 1 GB).
+static size_t auto_budget(const char *dir) {
+    const size_t avail = qw_mem_available(), need = model_bytes(dir) + (2ull << 30);
+    if (!avail || avail >= need) return 0;
+    return avail > (3ull << 30) ? avail - (1ull << 30) : avail;
+}
+
+static void engine_open(engine *e, const opts *o) {
     char defdir[1024];
-    if (!dir) { snprintf(defdir, sizeof defdir, "%s/.qwen4/model", getenv("HOME") ? getenv("HOME") : "."); dir = defdir; }
+    const char *dir = model_dir(o, defdir, sizeof defdir);
     double t0 = qw_time();
-    if (o->ram_budget) qw_set_ram_budget(o->ram_budget);
+    size_t budget = budget;
+    if (!budget && !o->force_mmap && (budget = auto_budget(dir)))
+        fprintf(stderr, "qwen4: %.1f GB of RAM free, the model is %.1f GB: streaming experts from the SSD within %.1f GB (--ram-budget to change)\n",
+                qw_mem_available() / 1e9, model_bytes(dir) / 1e9, budget / 1e9);
+    if (budget) qw_set_ram_budget(budget);
     if (qw_model_load(&e->m, dir)) exit(1);
     const int nth = o->threads > 0 ? o->threads : qw_cpu_physical_count();
     qw_pool_init(nth);
@@ -199,23 +230,23 @@ static void engine_open(engine *e, const opts *o) {
     // the budget becomes the expert cache. Without a budget, experts are memory-mapped.
     qw_ngram_params np = { 0, 0 };
     qw_experts_params xp = { 0, 0, 2, 1, o->io_limit };
-    if (o->ram_budget && !o->force_mmap) {
+    if (budget && !o->force_mmap) {
         const size_t used = qw_allocated_bytes() + e->m.backbone_size;
         const size_t ngram_cache = 64u << 20;
         const size_t margin = 256u << 20;
-        if (used + ngram_cache + margin + (64u << 20) > o->ram_budget)
-            QW_DIE("--ram-budget %.1f GB is too small: the backbone and buffers alone need %.1f GB", o->ram_budget / 1e9, (used + ngram_cache + margin) / 1e9);
+        if (used + ngram_cache + margin + (64u << 20) > budget)
+            QW_DIE("--ram-budget %.1f GB is too small: the backbone and buffers alone need %.1f GB", budget / 1e9, (used + ngram_cache + margin) / 1e9);
         np.direct = 1;
         np.cache_bytes = ngram_cache;
         xp.direct = 1;
-        xp.cache_bytes = o->ram_budget - used - ngram_cache - margin - 60u * 2400u * 1024u;   // minus transient slots
+        xp.cache_bytes = budget - used - ngram_cache - margin - 60u * 2400u * 1024u;   // minus transient slots
         xp.io_threads = 4;
         // the backbone mapping counts against the budget
-        qw_set_ram_budget(o->ram_budget - e->m.backbone_size);
+        qw_set_ram_budget(budget - e->m.backbone_size);
     }
     e->m.experts = qw_experts_open(&e->m, xp);
     e->m.ngram = qw_ngram_open(&e->m, np);
-    qw_ctx_set_prefetch(e->ctx, xp.direct && !o->no_prefetch);
+    qw_ctx_set_prefetch(e->ctx, xp.direct && o->prefetch);
     if (o->verbose)
         fprintf(stderr, "qwen4: loaded in %.1fs, kernels %s, %d threads, experts %s (%d cache slots), RAM allocated %.2f GB + backbone %.2f GB\n",
                 qw_time() - t0, qw_k.name, nth, xp.direct ? "direct" : "mmap", qw_experts_get_stats(e->m.experts).slots,
@@ -402,8 +433,8 @@ static int cmd_run(const opts *o) {
 static int cmd_tokenize(const opts *o) {
     engine e;
     memset(&e, 0, sizeof e);
-    const char *dir = o->model_dir ? o->model_dir : getenv("QWEN4_MODEL");
-    if (!dir) QW_DIE("-m DIR required");
+    char defdir[1024];
+    const char *dir = model_dir(o, defdir, sizeof defdir);
     char path[1200];
     snprintf(path, sizeof path, "%s/tokenizer.bin", dir);
     qw_tokenizer *tk = qw_tokenizer_load(path);
@@ -478,15 +509,13 @@ static int cmd_bench(const opts *o_in) {
     opts o = *o_in;
     engine e;
     engine_open(&e, &o);
-    // prompt: 512 tokens of ordinary text; generation: 256 greedy tokens
-    const char *para = "The history of computing is a story of people finding ways to make machines do arithmetic, "
-                       "then logic, then language. Early mechanical calculators gave way to relays and vacuum tubes, ";
-    char *text = malloc(64 * 1024);
-    text[0] = 0;
-    while (strlen(text) < 4000) strcat(text, para);
-    int cap = 8192;
+    // prompt: bench/prompt.txt (a ~500-token document and a request, chat template applied), at most
+    // 512 tokens; generation: 256 greedy tokens. A natural prompt matters: repeated text inflates the
+    // expert cache hit rate.
+    char *text = read_file(o.prompt_file ? o.prompt_file : "bench/prompt.txt", NULL);
+    int cap = (int) strlen(text) + 16;
     int32_t *toks = malloc(sizeof(int32_t) * (size_t) cap);
-    int n = qw_tokenize(e.tok, text, 0, toks, cap);
+    int n = qw_tokenize(e.tok, text, 1, toks, cap);
     const int n_prompt = QW_MIN(512, n);
     const int n_gen = o.n_gen > 0 && o.n_gen < 512 ? o.n_gen : 256;
     double t0 = qw_time();
@@ -619,7 +648,75 @@ static int cmd_kld(const opts *o_in) {
     return 0;
 }
 
+// ---------------------------------------------------------------- doctor: can this machine run the model?
+static int cmd_doctor(const opts *o) {
+    char defdir[1024], line[512], cpu[256] = "unknown";
+    const char *dir = model_dir(o, defdir, sizeof defdir);
+    int bad = 0;
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "model name : %255[^\n]", cpu) == 1) break;
+    if (f) fclose(f);
+    printf("CPU        %s, %d cores / %d threads\n", cpu, qw_cpu_physical_count(), qw_cpu_count());
+    const int avx2 = qw_cpu_has_avx2();
+    printf("  AVX2+FMA+F16C  %s\n", avx2 ? "yes" : "NO  (required: this CPU cannot run the engine)");
+    printf("  AVX-VNNI       %s\n", qw_cpu_has_avxvnni() ? "yes" : "no (optional)");
+    bad |= !avx2;
+    size_t total = 0;
+    f = fopen("/proc/meminfo", "r");
+    while (f && fgets(line, sizeof line, f)) if (sscanf(line, "MemTotal: %zu kB", &total) == 1) break;
+    if (f) fclose(f);
+    total *= 1024;
+    const size_t avail = qw_mem_available();
+    printf("RAM        %.1f GB total, %.1f GB free%s\n", total / 1e9, avail / 1e9, total < (7500ull << 20) ? "  (under 8 GB: not supported)" : "");
+    bad |= total < (7500ull << 20);
+    struct statvfs vf;
+    const size_t have = model_bytes(dir);
+    if (statvfs(qw_path_exists(dir) ? dir : (getenv("HOME") ? getenv("HOME") : "."), &vf) == 0) {
+        const double free_gb = (double) vf.f_bavail * vf.f_frsize / 1e9;
+        printf("Disk       %.0f GB free at %s%s\n", free_gb, qw_path_exists(dir) ? dir : "$HOME",
+               !have && free_gb < 40 ? "  (the model needs ~36 GB plus room: not enough)" : "");
+        bad |= !have && free_gb < 40;
+    }
+    if (!have) {
+        printf("Model      not found at %s (run the installer, or pass -m DIR)\n", dir);
+        return bad ? 1 : 0;
+    }
+    printf("Model      %.1f GB at %s\n", have / 1e9, dir);
+    // random 2 MB direct reads from experts.bin: the access pattern of expert cache misses
+    char p[1200];
+    snprintf(p, sizeof p, "%s/experts.bin", dir);
+    qw_file *xf = qw_file_open(p, 1);
+    const size_t xs = file_size(dir, "experts.bin");
+    double rate = 0;
+    if (xf && xs > (64u << 20)) {
+        void *buf = qw_alloc(2u << 20);
+        uint64_t r = 0x9E3779B97F4A7C15ull, bytes = 0;
+        const double t0 = qw_time();
+        while (qw_time() - t0 < 3.0) {
+            r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+            const int64_t off = (int64_t) ((r % ((xs - (2u << 20)) / 4096)) * 4096);
+            if (qw_file_read(xf, buf, 2u << 20, off)) break;
+            bytes += 2u << 20;
+        }
+        rate = bytes / (qw_time() - t0);
+        qw_free(buf);
+        qw_file_close(xf);
+        printf("SSD        %.2f GB/s random 2 MB reads (one thread)%s\n", rate / 1e9, rate < 300e6 ? "  (under 300 MB/s: hard disk or slow eMMC, not supported)" : "");
+        bad |= rate < 300e6;
+    }
+    const size_t budget = auto_budget(dir);
+    if (!budget) printf("Plan       the whole model fits in free RAM: memory-mapped, fastest mode\n");
+    else printf("Plan       stream experts from the SSD with a %.1f GB RAM budget (backbone %.1f GB stays in RAM)\n", budget / 1e9,
+                file_size(dir, "backbone.bin") / 1e9);
+    printf("Verdict    %s\n", bad ? "this machine does not meet the requirements" : "OK: run  qwen4 chat");
+    if (!bad) printf("           measured speeds per machine: bench/results.csv; on yours: qwen4 bench\n");
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    // doctor reports a missing AVX2 instead of exiting
+    if (argc > 1 && !strcmp(argv[1], "doctor")) { opts o; parse(&o, argc, argv); return cmd_doctor(&o); }
     qw_cpu_check_or_die();
     opts o;
     parse(&o, argc, argv);
@@ -629,6 +726,7 @@ int main(int argc, char **argv) {
     if (!strcmp(o.cmd, "bench")) return cmd_bench(&o);
     if (!strcmp(o.cmd, "tokenize")) return cmd_tokenize(&o);
     if (!strcmp(o.cmd, "kld")) return cmd_kld(&o);
+    if (!strcmp(o.cmd, "doctor")) return cmd_doctor(&o);
     usage();
     return 1;
 }

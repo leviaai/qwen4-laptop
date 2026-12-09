@@ -63,7 +63,15 @@ PACKED ?= $(HOME)/packed
 clean:
 	rm -rf $(B) qwen4
 
-.PHONY: all test check-full check-quick check-loader clean
+.PHONY: all test check-full check-quick check-loader release clean
 
 $(B)/test_blocks: tests/test_blocks.c $(LIB_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)
+
+# release binary: fully static, so it runs on any x86-64 Linux regardless of glibc version
+release: $(PLAIN_OBJ) $(V3_OBJ)
+	mkdir -p dist
+	$(CC) -static -o dist/qwen4-linux-x64 $^ $(LDLIBS)
+	strip dist/qwen4-linux-x64
+	cp tools/repack.py tools/gguflib.py dist/
+	cd dist && sha256sum qwen4-linux-x64 repack.py gguflib.py > SHA256SUMS

@@ -1,3 +1,14 @@
 date,commit,machine,cpu,threads,ram_cap,io_limit,disk,engine,prompt_tps,gen_tps,ttft_s,peak_rss_gb,ssd_mb_per_tok,expert_hit,mtp_accept,sustained_tps,notes
 2026-12-09T17:41:15Z,e3c2fbd-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay (NVMe)",llama.cpp,57.25,10.27,,,,,,,llama.cpp 279ba5e
 2026-12-09T17:42:01Z,e3c2fbd-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay (NVMe)",qwen4,31.70,11.40,16.235,14.38,0.0,0.000,,,
+2026-12-09T18:16:22Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,16G,none,"overlay (NVMe)",qwen4,30.40,10.94,16.929,16.43,24.5,0.999,,,prefetch_useful=0.010 M6 prefetch (old repetitive bench prompt: hit rate inflated)
+2026-12-09T18:17:11Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,none,"overlay (NVMe)",qwen4,29.07,9.62,17.712,7.84,51.7,0.919,,,prefetch_useful=0.253 M6 prefetch (old repetitive bench prompt: hit rate inflated)
+2026-12-09T18:18:08Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,16G,none,"overlay (NVMe)",qwen4,31.22,11.39,16.481,16.43,0.9,0.999,,,prefetch_useful=0.000 M4 no-prefetch (old repetitive bench prompt: hit rate inflated)
+2026-12-09T18:18:55Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,none,"overlay (NVMe)",qwen4,29.88,10.25,17.231,7.84,51.3,0.919,,,prefetch_useful=0.000 M4 no-prefetch (old repetitive bench prompt: hit rate inflated)
+2026-12-09T18:20:04Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay (NVMe)",qwen4,30.68,11.27,16.183,19.46,0.0,0.000,,,prefetch_useful=0.000 in RAM, realistic prompt
+2026-12-09T18:20:56Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,none,"overlay (NVMe)",qwen4,27.55,8.66,18.064,7.85,186.7,0.706,,,prefetch_useful=0.000 prefetch off
+2026-12-09T18:21:49Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,none,"overlay (NVMe)",qwen4,27.42,8.35,18.148,7.86,186.9,0.707,,,prefetch_useful=0.393 prefetch on
+2026-12-09T18:23:07Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,2G,"overlay (NVMe)",qwen4,14.91,6.17,33.337,7.86,186.7,0.706,,,prefetch_useful=0.000 prefetch off
+2026-12-09T18:24:27Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,2G,"overlay (NVMe)",qwen4,14.55,6.20,34.172,7.86,186.9,0.707,,,prefetch_useful=0.393 prefetch on
+2026-12-09T18:26:28Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,1G,"overlay (NVMe)",qwen4,8.52,4.32,58.342,7.85,186.7,0.706,,,prefetch_useful=0.000 prefetch off
+2026-12-09T18:28:29Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,1G,"overlay (NVMe)",qwen4,8.50,4.32,58.469,7.86,186.9,0.707,,,prefetch_useful=0.517 prefetch on
