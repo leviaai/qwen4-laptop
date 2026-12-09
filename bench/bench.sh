@@ -5,7 +5,7 @@
 #   bench/bench.sh [engine|llama|both] [RAM_CAPS...]
 #
 #   RAM_CAPS: e.g. 8G 16G (engine only; "none" = no budget). Default: 8G 16G.
-#   env: PACKED (~/packed), GGUF (llama.cpp model), THREADS (all cores), IO_LIMIT (e.g. 500M),
+#   env: PACKED (~/packed), GGUF (llama.cpp model), THREADS (physical cores), IO_LIMIT (e.g. 500M),
 #        MACHINE (label, default hostname), DISK (label), CPUSET (e.g. 0-3, uses taskset),
 #        ENGINE_ARGS (extra qwen4 flags, e.g. --mtp), NOTE (free text for the notes column),
 #        WARM=1 (allow the warm start; by default runs are cold: --no-warm)
@@ -19,7 +19,7 @@ CAPS=("$@"); [ ${#CAPS[@]} -gt 0 ] || CAPS=(8G 16G)
 PACKED=${PACKED:-$HOME/packed}
 GGUF=${GGUF:-$HOME/models/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}
 LLAMA=${LLAMA:-$HOME/llama.cpp/build/bin}
-THREADS=${THREADS:-$(nproc)}
+THREADS=${THREADS:-$(lscpu -p=core,socket | grep -v "^#" | sort -u | wc -l)}   # physical cores, like the engine
 MACHINE=${MACHINE:-$(hostname)}
 DISK=${DISK:-$(findmnt -no SOURCE -T "$PACKED" 2>/dev/null | head -1 | tr -d "\n" || echo unknown)}
 CPU=$(lscpu | sed -n 's/^Model name:\s*//p' | head -1)

@@ -12,3 +12,31 @@ date,commit,machine,cpu,threads,ram_cap,io_limit,disk,engine,prompt_tps,gen_tps,
 2026-12-09T18:24:27Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,2G,"overlay (NVMe)",qwen4,14.55,6.20,34.172,7.86,186.9,0.707,,,prefetch_useful=0.393 prefetch on
 2026-12-09T18:26:28Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,1G,"overlay (NVMe)",qwen4,8.52,4.32,58.342,7.85,186.7,0.706,,,prefetch_useful=0.000 prefetch off
 2026-12-09T18:28:29Z,7babf25-dirty,vastai-epyc7282,"AMD EPYC 7282 16-Core Processor",16,8G,1G,"overlay (NVMe)",qwen4,8.50,4.32,58.469,7.86,186.9,0.707,,,prefetch_useful=0.517 prefetch on
+2026-12-09T20:54:37Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,63.14,12.80,7.900,19.92,0.0,0.000,,,"--no-mtp prompt_ssd_mb/tok=0.0 MTP off"
+2026-12-09T20:55:04Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,60.17,17.00,8.369,20.62,0.0,0.000,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=0.0 MTP K=3"
+2026-12-09T20:55:36Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,16G,none,"overlay",qwen4,41.07,15.45,12.411,16.94,44.8,0.940,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=54.4 MTP K=3"
+2026-12-09T20:56:11Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,none,"overlay",qwen4,50.85,10.70,9.880,8.34,111.7,0.823,,,"--no-mtp prompt_ssd_mb/tok=52.5 MTP off"
+2026-12-09T20:56:42Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,none,"overlay",qwen4,49.60,14.19,10.342,8.34,139.3,0.815,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=54.4 MTP K=3"
+2026-12-09T20:57:34Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,2G,"overlay",qwen4,23.83,8.88,21.092,8.34,111.7,0.823,,,"--no-mtp prompt_ssd_mb/tok=52.5 MTP off"
+2026-12-09T20:58:26Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,2G,"overlay",qwen4,23.08,8.92,22.329,8.34,139.3,0.815,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=54.4 MTP K=3"
+2026-12-09T20:59:18Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,2G,"overlay",qwen4,22.98,8.97,22.353,8.34,142.6,0.821,0.803,,"--mtp --prefetch tok/pass=2.46 prefetch_useful=0.561 prompt_ssd_mb/tok=54.4 MTP K=3 prefetch"
+2026-12-09T21:00:09Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,2G,"overlay",qwen4,23.76,9.00,21.114,8.34,118.0,0.835,,,"--no-mtp --prefetch prefetch_useful=0.538 prompt_ssd_mb/tok=52.5 MTP off prefetch"
+2026-12-09T21:01:22Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,1G,"overlay",qwen4,14.86,6.91,33.870,8.34,111.7,0.823,,,"--no-mtp prompt_ssd_mb/tok=52.5 MTP off"
+2026-12-09T21:02:43Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,1G,"overlay",qwen4,14.30,5.73,36.245,8.34,139.3,0.815,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=54.4 MTP K=3"
+2026-12-09T21:04:05Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,1G,"overlay",qwen4,14.32,5.74,36.134,8.34,142.4,0.821,0.803,,"--mtp --prefetch tok/pass=2.46 prefetch_useful=0.579 prompt_ssd_mb/tok=54.4 MTP K=3 prefetch"
+2026-12-09T21:05:18Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,8G,1G,"overlay",qwen4,14.93,6.77,33.708,8.34,118.0,0.835,,,"--no-mtp --prefetch prefetch_useful=0.548 prompt_ssd_mb/tok=52.5 MTP off prefetch"
+2026-12-09T21:11:08Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",llama.cpp,58.34,11.25,,,,,,,llama.cpp 279ba5e
+2026-12-09T21:11:41Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,53.64,12.42,9.288,19.91,0.0,0.000,,,"--no-mtp prompt_ssd_mb/tok=0.0 same-window pair 1 MTP off"
+2026-12-09T21:12:08Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,51.95,16.84,9.688,20.62,0.0,0.000,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=0.0 same-window pair 1 MTP K=3"
+2026-12-09T21:15:10Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",llama.cpp,58.52,11.21,,,,,,,llama.cpp 279ba5e
+2026-12-09T21:15:43Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,53.48,12.35,9.314,19.92,0.0,0.000,,,"--no-mtp prompt_ssd_mb/tok=0.0 same-window pair 2 MTP off"
+2026-12-09T21:16:10Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,52.26,16.88,9.627,20.61,0.0,0.000,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=0.0 same-window pair 2 MTP K=3"
+2026-12-09T21:21:39Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",llama.cpp,83.25,11.55,,,,,,,llama.cpp 279ba5e
+2026-12-09T21:22:09Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,62.53,12.81,7.975,19.92,0.0,0.000,,,"--no-mtp prompt_ssd_mb/tok=0.0 same-window pair 3 MTP off"
+2026-12-09T21:22:35Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,61.47,17.61,8.201,20.62,0.0,0.000,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=0.0 same-window pair 3 MTP K=3"
+2026-12-09T21:25:18Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",llama.cpp,83.03,11.6,,,,,,,llama.cpp 279ba5e
+2026-12-09T21:25:48Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,62.79,12.80,7.943,19.91,0.0,0.000,,,"--no-mtp prompt_ssd_mb/tok=0.0 same-window pair 4 MTP off"
+2026-12-09T21:26:14Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,61.18,17.44,8.234,20.62,0.0,0.000,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=0.0 same-window pair 4 MTP K=3"
+2026-12-09T21:28:58Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",llama.cpp,82.95,11.52,,,,,,,llama.cpp 279ba5e
+2026-12-09T21:29:28Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,61.72,12.83,8.082,19.92,0.0,0.000,,,"--no-mtp prompt_ssd_mb/tok=0.0 same-window pair 5 MTP off"
+2026-12-09T21:29:54Z,61b4057-dirty,7692ed4e30a5,"AMD EPYC 7282 16-Core Processor",16,none,none,"overlay",qwen4,60.86,17.68,8.276,20.62,0.0,0.000,0.803,,"--mtp tok/pass=2.46 prompt_ssd_mb/tok=0.0 same-window pair 5 MTP K=3"

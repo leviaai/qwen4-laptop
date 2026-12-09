@@ -57,7 +57,8 @@ static void usage(void) {
         "  -t N              threads (default: one per physical core)\n"
         "  --ram-budget SIZE cap all RAM the engine allocates (e.g. 8G); experts beyond it stream from the SSD\n"
         "  --io-limit RATE   cap SSD read speed (e.g. 500M) to simulate slower disks\n"
-        "  --mtp             speculative decoding with the MTP head (same output, fewer passes)\n"
+        "  --no-mtp          turn off MTP speculative decoding (on by default: same output, fewer passes;\n"
+        "                    turn it off on slow disks, about 1 GB/s or less)\n"
         "  --mtp-max K       draft up to K tokens per pass (default 3, max 7)   --mtp-conf P  draft only while p(top-1) >= P (0.65)\n"
         "  --no-warm         do not preload the experts that were hot in the last run (cold benchmarks)\n"
         "  --prefetch        read the next layer's predicted experts early (off by default: slower on the SSDs measured so far)\n"
@@ -77,6 +78,7 @@ static void parse(opts *o, int argc, char **argv) {
     o->sp.repeat_penalty = 1.0f;
     o->sp.presence_penalty = 0.0f;
     o->batch = 256;
+    o->mtp_max = 3;   // MTP on by default (--no-mtp for slow disks)
     o->mtp_conf = 0.65f;
     o->bos = -1;
     int i = 1;
@@ -229,6 +231,9 @@ static void engine_open(engine *e, const opts *o) {
     if (budget) qw_set_ram_budget(budget);
     if (qw_model_load(&e->m, dir)) exit(1);
     const int nth = o->threads > 0 ? o->threads : qw_cpu_physical_count();
+    if (nth > qw_cpu_physical_count())
+        fprintf(stderr, "qwen4: warning: %d threads on %d physical cores; the workers spin while they wait, "
+                        "so more threads than cores is much slower (measured 2.4x slower at 32 on 16)\n", nth, qw_cpu_physical_count());
     qw_pool_init(nth);
 
     char path[1200];

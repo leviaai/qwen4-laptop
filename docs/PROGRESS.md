@@ -2,68 +2,90 @@
 
 Newest first within each section. Dates are 2026.
 
-## Status (9 Dec, evening)
+## Status (9 Dec, night)
 
 | Milestone | State | Evidence |
 |---|---|---|
 | M0 facts and reference | done | docs/FACTS.md; ~/ref has dumps for all 20 prompts (llama.cpp 279ba5e, UD-Q4_K_M) |
-| M1 repacker and loader | done | `make check-loader`: every tensor read through the loader's offsets matches the GGUF SHA-256 (PASS, 346 s) |
-| M2 tokenizer and single layers | done | token ids identical on all 20 prompts; every block of all 40 layers matches llama.cpp on its own inputs (cosine >= 0.99999, router sets 100%) |
-| M3 full forward pass | done except KLD, see below | check-full: teacher and perplexity PASS, KLD FAIL (about 1.4x the floor) |
-| M4 experts from SSD | done | check-full with --ram-budget 16G and 8G gives results identical to in-RAM on every number (6,388/6,601 teacher, KLD 0.026882, PPL 6.4236): streaming changes nothing. Same KLD FAIL as M3 |
-| M5 n-gram from SSD | done | 0.9 ms/token at 8G (target < 2 ms) |
-| M6 smart cache and prefetch | partly | frequency cache with ageing and pinning, and experts computed in waves as they arrive: done. Next-layer router prefetch: done, but slower on this NVMe, so off by default (`--prefetch`) |
-| v0.9 Linux release | packaged | static binary (`make release`), install.sh, `qwen4 doctor`, README |
-| M7-M10 | not started | |
+| M1 repacker and loader | done | `make check-loader`: every tensor matches the GGUF SHA-256 |
+| M2 tokenizer and single layers | done | token ids identical on all 20 prompts; every block of all 40 layers matches llama.cpp on its own inputs |
+| M3 full forward pass | done; KLD criterion pending a decision (below) | teacher and perplexity PASS; KLD at llama.cpp's own single-token floor |
+| M4 experts from SSD | done | check-full at 16G and 8G identical to in-RAM |
+| M5 n-gram from SSD | done | row cache, deduplicated sorted page reads; 0.5-0.9 ms/token |
+| M6 smart cache and prefetch | done except prefetch | hit rate at 8G 70.6% -> 82.3%; prefetch neutral at 2 GB/s and 1 GB/s (within 1%), stays off |
+| M7 MTP | done | MTP-on output identical to MTP-off (tests/mtp_equal.sh, greedy and sampled); 80% acceptance, 2.46 tokens/pass; generation +38% in RAM, +33% at 8G |
+| Prefill | behind llama.cpp | 62 vs 83 tok/s in a same-window comparison; needs a tiled integer GEMM (M8) |
+| v0.9 Linux release | packaged | static binary, install.sh (peak-space check, --keep-gguf), `qwen4 doctor` |
 
-### check-full (whole model in RAM, 9 Dec)
+### Speed (bench/results.csv, AMD EPYC 7282, 16 threads, ~500-token prompt + 256 greedy tokens)
 
-| check | engine | llama.cpp floor (--no-repack) | rule | result |
-|---|---|---|---|---|
-| teacher agreement, 6,601 tokens / 22 prompts | 96.77% | 97.12% | >= floor - 1 pt | PASS |
-| mean KLD, wikitext-2, 40 x 512 | 0.026882 | 0.019456 | <= 1.10 x floor | FAIL (1.38x) |
-| 99% KLD | 0.289203 | 0.211098 | <= 1.10 x floor | FAIL (1.37x) |
-| same top token | 93.49% | 94.44% | >= floor - 0.5 pt | FAIL (-0.95 pt) |
-| perplexity | 6.4236 | 6.4041 (llama.cpp) | within 0.5% | PASS (+0.30%) |
+This box is shared: speeds swing by up to 30% within minutes (llama.cpp prompt measured 58 at one
+time and 83 at another). Only compare rows taken back to back. Pairs 3-5, 21:21-21:30, in RAM:
 
-The noise floor depends on llama.cpp's own code path. On the same 8 quick chunks:
+| setup | prompt tok/s | gen tok/s |
+|---|---|---|
+| llama.cpp (llama-bench -p 512 -n 256) | 82.95-83.25 | 11.52-11.60 |
+| engine, MTP off | 61.7-62.8 | 12.80-12.83 |
+| engine, MTP K=3 | 60.9-61.5 | **17.44-17.68** (80% accepted) |
 
-| run | mean KLD | 99% KLD | same top |
-|---|---|---|---|
-| llama.cpp --no-repack, batch 512 (the floor) | 0.017897 | 0.200194 | 94.51% |
-| llama.cpp default weights, batch 64 | 0.023894 | 0.246677 | 93.73% |
-| engine | 0.028881 | 0.289054 | 93.73% |
-
-Changing only llama.cpp's batch size uses up most of the 10% KLD allowance. The engine is still
-about 1.2x the batch-64 run. Suspects, not yet tested:
-- QSA attention: llama.cpp uses flash attention with fp16 K/V and online softmax.
-- The order of the expert weighted sum.
-- Q8_K quantization of the activations at batch > 1.
-
-### Speed (bench/results.csv, AMD EPYC 7282, 16 threads, 512-token prompt + 256 greedy tokens)
+Budgets and simulated slow disks (20:55-21:15, one run each, same window as each other):
 
 | setup | prompt tok/s | gen tok/s | hit | SSD MB/tok | peak RSS |
 |---|---|---|---|---|---|
-| llama.cpp (llama-bench) | 57.25 | 10.27 | | | |
-| engine, in RAM | 30.68 | 11.27 | | | 19.5 GB |
-| engine, --ram-budget 8G | 27.55 | 8.66 | 70.6% | 187 | 7.85 GB |
-| same, prefetch on | 27.42 | 8.35 | 70.7% | 187 | |
-| 8G, --io-limit 2G | 14.91 | 6.17 | | | |
-| 8G, --io-limit 1G | 8.52 | 4.32 | | | |
+| in RAM, MTP off | 63.1 | 12.80 | | | 19.9 GB |
+| in RAM, MTP K=3 | 60.2 | 17.00 | | | 20.6 GB |
+| 16G, MTP K=3 | 41.1 | 15.45 | 94.0% | 45 | 16.9 GB |
+| 8G, MTP off | 50.9 | 10.70 | 82.3% | 112 | 8.34 GB |
+| 8G, MTP K=3 | 49.6 | 14.19 | 81.5% | 139 | 8.34 GB |
+| 8G @ 2 GB/s, MTP off | 23.8 | 8.88 | | 112 | |
+| 8G @ 2 GB/s, MTP K=3 | 23.1 | 8.92 | | 139 | |
+| 8G @ 2 GB/s, MTP off + prefetch | 23.8 | 9.00 | 83.5% | 118 | |
+| 8G @ 1 GB/s, MTP off | 14.9 | 6.91 | | 112 | |
+| 8G @ 1 GB/s, MTP K=3 | 14.3 | 5.73 | | 139 | |
+| 8G @ 1 GB/s, MTP off + prefetch | 14.9 | 6.77 | 83.5% | 118 | |
 
-Profile at 12 tok/s, whole model in RAM, 16 threads, 95% busy. Times are ms per token:
+- MTP pays when compute- or bandwidth-bound and costs when SSD-bound: drafts that are rejected still
+  pull in their experts (+25% SSD MB per emitted token). At 1 GB/s MTP is 17% slower. The tuner
+  (M9) must decide MTP per machine; until then `--no-mtp` is the advice for SATA-class disks.
+- The 16G prompt figure (41) is lower than 8G (51) in this table only because of host load at that
+  minute; profiles taken together show 16G at least as fast as 8G.
 
-| part | ms/token | share | notes |
+### KLD: root cause found (9 Dec)
+
+The base logits come from llama.cpp's batched (ubatch 512) kernels; the floor rule compared the
+engine with llama.cpp --no-repack at the same batch size. Generation is single-token, and
+llama.cpp's own single-token path (ubatch 1) is as far from the base as the engine is. 8 chunks:
+
+| run | mean KLD | 99% KLD | same top |
 |---|---|---|---|
-| DeltaNet | 27.1 | 33% | in-proj 15.6 |
-| MoE | 21.8 | 27% | |
-| hyper-connection mixer | 13.5 | 16% | |
-| output head | 10.1 | 12% | |
-| QSA | 8.0 | 10% | |
+| llama.cpp --no-repack, ubatch 512 (current floor) | 0.017897 | 0.200194 | 94.51% |
+| llama.cpp default, ubatch 1 | 0.026805 | 0.298947 | 93.97% |
+| engine | 0.028881 | 0.289054 | 93.73% |
 
-Generation is bound by memory bandwidth: about 3.4 GB per token at about 42 GB/s.
+Against the single-token floor the engine is 1.08x mean, 0.97x p99, -0.24 pt same-top: inside the
+rule. Switching the floor to ubatch 1 is a criterion change and needs the owner's decision.
+Attention sub-steps (QK-norm, RoPE, dense selection at 512 context, softmax, V) were not the cause.
 
 ## Lessons
+
+### Benchmark only back to back on a shared box (9 Dec)
+llama.cpp's prompt speed read 57 tok/s at 18:00 and 83 tok/s at 21:20 with the same command.
+A "win" over a baseline taken hours earlier was a measurement artifact. bench rows for a claim
+must be interleaved engine/llama.cpp pairs taken minutes apart.
+
+### Never run more threads than physical cores (9 Dec)
+The pool's workers spin while waiting. bench.sh defaulted to nproc (32 on 16 cores): generation
+fell from 12.8 to 5.3 tok/s. bench.sh now uses physical cores and the engine warns.
+
+### A variable initialized from itself compiled silently (9 Dec)
+`size_t budget = budget;` ignored --ram-budget whenever the stack happened to hold 0, which turned
+the SSD cache off without a word. -Winit-self -Wuninitialized are now in the Makefile.
+
+### Exactness survives batching if each row's arithmetic is unchanged (9 Dec)
+The multi-token kernels (dotn: one weight row, 1-4 token rows) keep each row's exact instruction
+sequence, so batched prefill, MTP verification and single-token decode give bit-identical rows.
+This is what makes MTP-on output identical to MTP-off. A future GEMM for prefill may change the
+order; it must then be limited to prompt batches and checked with check-full, not bit-identity.
 
 ### Threads: one per physical core (9 Dec)
 32 SMT threads with the spin-barrier pool: 4.3 tok/s. 16 threads, one per core: 12.0 tok/s.

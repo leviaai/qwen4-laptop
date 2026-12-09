@@ -54,15 +54,23 @@ On the dev box (AMD EPYC 7282, 16 threads, NVMe), from [bench/results.csv](bench
 
 | Setup | Prompt tok/s | Generation tok/s | Expert cache hit | SSD MB/token |
 |---|---|---|---|---|
-| llama.cpp, whole model in RAM | 57.3 | 10.3 | – | – |
-| qwen4, whole model in RAM | 30.7 | 11.3 | – | – |
-| qwen4, `--ram-budget 8G` | 27.6 | 8.7 | 70.6% | 187 |
-| qwen4, 8G, SSD capped at 2 GB/s | 14.9 | 6.2 | 70.6% | 187 |
-| qwen4, 8G, SSD capped at 1 GB/s | 8.5 | 4.3 | 70.6% | 187 |
+| llama.cpp, whole model in RAM | 83.0 | 11.5 | – | – |
+| qwen4, whole model in RAM, `--no-mtp` | 62.0 | 12.8 | – | – |
+| qwen4, whole model in RAM, MTP (default) | 61.0 | 17.5 | – | – |
+| qwen4, `--ram-budget 16G`, MTP | 41.1 | 15.5 | 94.0% | 45 |
+| qwen4, `--ram-budget 8G`, MTP | 49.6 | 14.2 | 81.5% | 139 |
+| qwen4, `--ram-budget 8G`, `--no-mtp` | 50.9 | 10.7 | 82.3% | 112 |
+| qwen4, 8G, SSD capped at 2 GB/s, `--no-mtp` | 23.8 | 8.9 | 82.3% | 112 |
+| qwen4, 8G, SSD capped at 1 GB/s, `--no-mtp` | 14.9 | 6.9 | 82.3% | 112 |
+
+The first three rows were measured back to back; the shared server's speed varies by up to 30%
+over an hour, so rows taken at different times are only roughly comparable.
 
 These are server numbers. A server has much more memory bandwidth than a laptop.
-Measurements on real 8 GB and 16 GB laptops are still to come. Prompt processing is about half
-llama.cpp's speed for now, and making it faster is planned for v1.
+Measurements on real 8 GB and 16 GB laptops are still to come.
+- Generation is faster than llama.cpp: +11% without MTP, +50% with it.
+- Prompt processing is about 25% slower than llama.cpp; a faster prompt path is planned.
+- On a slow disk (about 1 GB/s or less) MTP reads more experts than it saves: use `--no-mtp`.
 
 ## Correctness
 
