@@ -9,3 +9,43 @@ packed/
 dumps/
 tune.json
 dist/
+
+# Editor and OS junk
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Secrets and tokens (HF token, etc.)
+.env
+.env.*
+*.pem
+*.key
+.hf_home/
+.cache/
+
+# Python
+.venv/
+venv/
+*.pyc
+
+# Model weights and repacked copies, wherever they land (several GB)
+models/
+*.gguf
+*.bin
+*.safetensors
+*.q4repack
+
+# Run output from rented/test machines. Keep it out of git; only append
+# rows to bench/results.csv (tracked) and copy findings into docs/PROGRESS.md.
+/ref/
+/out/
+/results_*/
+/*.log
+*.core
+core.*
+perf.data*
+*.nsys-rep
+*.tmp
