@@ -89,7 +89,7 @@ int main(int argc, char **argv) {
     const int T = (int) (n / (size_t) E);
     if (T > 64) QW_DIE("prompt has %d tokens; this test handles at most 64", T);
     free(tok);
-    qw_ctx_params cp = { 4096, 64, qw_pool_size() };
+    qw_ctx_params cp = { 4096, 64, qw_pool_size(), 0 };
     float *o = malloc(sizeof(float) * (size_t) T * E);
     printf("%-5s %-10s %10s %10s %6s %s\n", "layer", "block", "min cos", "mean cos", "worst", "router sets equal");
     for (int il = l0; il <= l1; il++) {

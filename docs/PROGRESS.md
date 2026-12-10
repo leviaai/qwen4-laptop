@@ -19,6 +19,19 @@ with the older ones.
       llama-perplexity -m <split 1> -f wiki.test.raw -c 512 -b 2048 --chunks 40 -t 16 \
           --kl-divergence-base ~/ref/kld/base.kld
 
+- **The new base is not the old base.** Same llama.cpp commit, model SHA-256 and settings, but PPL
+  6.4731 here vs 6.4170 on the old box, different from chunk 1 on (3.7072 vs 3.6869). This box repeats
+  its own numbers exactly (4 chunks rerun with another job running: identical), so the old box most
+  likely used a different wikitext file (its source and hash were not recorded). The KLD rules
+  are relative to a floor on the same base, so all floor logs are recomputed against the new base; the
+  old ones (tests/ref_small/kld/* before 10 Dec) belong to the old base and must not be compared
+  with new numbers.
+- Reference dumps for all 20 prompts remade (~/ref, 27 GB). tests/golden_small came out byte-identical
+  to the old box's, so llama.cpp's numerics are the same here; this supports the text, not the CPU, as
+  the cause of the PPL gap above.
+- `make test` with the model: tokenizer ids identical on all 20 prompts; every block of all 40 layers
+  matches llama.cpp on its own inputs (cosine >= 0.99999, same top-8 experts). PASS.
+
 ## Status (9 Dec, night)
 
 | Milestone | State | Evidence |
