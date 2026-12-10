@@ -80,7 +80,7 @@ static void parse(opts *o, int argc, char **argv) {
     o->sp.top_p = 0.8f;
     o->sp.repeat_penalty = 1.0f;
     o->sp.presence_penalty = 0.0f;
-    o->batch = 256;
+    o->batch = 512;
     o->mtp_max = 3;   // MTP on by default (--no-mtp for slow disks)
     o->mtp_conf = 0.65f;
     o->bos = -1;

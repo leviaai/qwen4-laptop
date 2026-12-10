@@ -7,7 +7,7 @@
 #include "json.h"
 
 #define QW_MAX_LAYERS 48
-#define QW_MAX_BATCH 256   // tokens per forward call (prefill batches; experts are read once per batch)
+#define QW_MAX_BATCH 512   // tokens per forward call (prefill batches; experts are read once per batch)
 // forward calls of at least this many tokens take the prefill path when experts stream from the SSD:
 // misses go through the bypass ring and never enter the cache. Decoding (MTP verify) must stay below it.
 #define QW_STREAM_MIN_T 8
