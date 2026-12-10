@@ -13,7 +13,7 @@ with the older ones.
 - llama.cpp built at 279ba5e (tests/ref_small/llama_commit.txt).
 - Model: the two UD-Q4_K_M splits from the pinned Hugging Face commit 3260a77d6f04, downloaded once.
 - wikitext-2 test text from llama.cpp's scripts/get-wikitext-2.sh source (ggml-org/ci
-  wikitext-2-raw-v1.zip); wiki.test.raw SHA-256 173c87a5...7dd08.
+  wikitext-2-raw-v1.zip); wiki.test.raw SHA-256 173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08.
 - `base.kld` command (settings read from tests/ref_small/kld/base.log; the old box's PPL was 6.4170):
 
       llama-perplexity -m <split 1> -f wiki.test.raw -c 512 -b 2048 --chunks 40 -t 16 \
