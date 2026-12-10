@@ -87,7 +87,7 @@ with the older ones.
 | v0.9 Linux release | released as v0.9-linux | static binary, install.sh (peak-space check, --keep-gguf), `qwen4 doctor` |
 | M8 prompt GEMM | on hold | owner's decision 9 Dec: real laptop numbers first |
 
-### Review fixes (10 Dec): done without the model, not yet committed
+### Review fixes (10 Dec): on branch `review-fixes`, not yet checked with the model
 Built and tested in WSL (Ubuntu 24.04, gcc 13): `make test` (with the new tests/test_units.c), `make asan`,
 `make tsan`, `tools/test_repack.py`. Each new test was checked by putting the old bug back: it fails.
 - install.sh: the GGUF comes from the pinned Hugging Face commit (3260a77d6f04), not `main`, so a
@@ -112,6 +112,24 @@ Built and tested in WSL (Ubuntu 24.04, gcc 13): `make test` (with the new tests/
   tensors in the same order, checked on the real headers).
 
 Checked with the model on 10 Dec (plan step 3, above): make test, check-full, bench rows, README re-measured.
+
+### Windows port and self-tuner (10 Dec, overnight): on branch `windows-port`, not yet run with the model
+Plan steps 1-2 (docs/PLAN.md). Built with MinGW-w64 GCC 13 from WSL (`make windows`); the tests run
+natively on the test laptop (i5-1335U, 2P + 8E cores, Windows 11) and on GitHub's windows-latest.
+- `src/platform_win.c`: unbuffered overlapped reads (one event per thread), mapped backbone, Win32 pool,
+  waitable-timer sleeps, UTF-8 console in and out, Ctrl-C with the Linux behaviour, memory = min(free RAM,
+  free commit), performance/efficiency cores, power throttling (EcoQoS) off. `main.c` has no OS calls left.
+- `install.ps1`: same checks and pinned GGUF as install.sh; tested on the laptop up to the model download
+  (space message; with a fake model: SSD check, release download, checksums, CPU check, doctor).
+- Self-tuner (`src/tuner.c`, `qwen4 tune`, `--no-tune`): threads measured on a Q4_K matvec workload
+  (190 MB, fewest threads within 3% of the best); on the first run with a model, MTP drafts 3..0 and
+  prefetch measured with 48-token prompts + 32 greedy tokens; kept in tune.json per CPU, model folder and
+  RAM budget (within 20%). bench.sh passes `--no-tune`: rows record the settings they name.
+  Laptop: 8 of 10 cores (30.2 GB/s; all 10: 28.9; the 2 P-cores alone: 20.0). WSL (6 vCPU): 5-6.
+- Automatic budget margin 2 GB on Windows (SPEC.md), 1 GB on Linux.
+- **Not yet tested with the model**: the generation half of the tuner, unbuffered reads of the real
+  experts.bin and ngram.bin, chat in a real console (UTF-8 holdback, a real Ctrl-C key press: the test
+  sends a generated event), Defender's first-read scan. All are plan step 5.
 
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
@@ -168,6 +186,14 @@ with like; docs/SPEC.md and tools/check_full.sh updated.
 Attention sub-steps (QK-norm, RoPE, dense selection at 512 context, softmax, V) were not the cause.
 
 ## Lessons
+
+### MinGW-w64 differs from glibc in ways the compiler does not report (10 Dec)
+- `fmaf` from MinGW's runtime is not fused without `-mfma`: 20% of 20M results differed from glibc.
+  kernels_scalar.c uses its own exact `qw_fmaf` (round-to-odd in double) on Windows.
+- GCC spills AVX registers with aligned moves to a stack Win64 only aligns to 16 (GCC bug 54412): build
+  with `-Wa,-muse-unaligned-vector-move`.
+- A file opened without FILE_FLAG_OVERLAPPED serializes all reads on its handle, even from many threads.
+- GenerateConsoleCtrlEvent does not wake a pending ReadConsoleW: the handler injects an Enter key.
 
 ### A new test must fail on the old code (10 Dec)
 Each unit test added for the review fixes was run once with the old bug put back (spinning throttle,

@@ -40,11 +40,17 @@ qwen4 chat                                   # terminal chat (Ctrl-C stops an an
 qwen4 run -p "Explain RAID 5 in two lines"   # one-shot prompt
 qwen4 doctor                                 # can this machine run it, and how
 qwen4 bench                                  # 512-token prompt + 256 generated tokens
+qwen4 tune                                   # measure this machine again (e.g. after a RAM upgrade)
 ```
 
+The first `chat`, `run` or `bench` measures the machine once: the thread count (a few seconds), then, with
+the model loaded, the number of MTP drafts and whether prefetch helps with your disk and RAM (about a
+minute). The result is kept in `tune.json` in the cache folder (`~/.cache/qwen4`, or
+`%LOCALAPPDATA%\qwen4\cache` on Windows) and used from then on. `--no-tune` uses the built-in defaults instead.
+
 Useful options: `--ram-budget 8G` caps all memory the engine uses. Without it, the engine keeps the whole model memory-mapped
-if it fits in free RAM, and otherwise streams from the SSD within free RAM minus 1 GB. Other options: `-t N` for threads
-(default: physical cores), `--effort low|medium|high|off` for reasoning effort, `--temp`, `--greedy`.
+if it fits in free RAM, and otherwise streams from the SSD within free RAM minus 1 GB (2 GB on Windows). Other options: `-t N` for threads
+(default: measured), `--no-mtp` / `--mtp-max N` and `--prefetch` / `--no-prefetch` (these skip the measurement), `--effort low|medium|high|off` for reasoning effort, `--temp`, `--greedy`.
 Run `qwen4 --help` for the rest.
 
 ## Requirements
@@ -87,7 +93,8 @@ Measurements on real 8 GB and 16 GB laptops are still to come.
 - Prompt processing is about 25% slower than llama.cpp; a faster prompt path is planned.
 - MTP drafts that are rejected still pull in their experts: the cache hit rate falls (82.5% -> 74.0% at 8G) and
   the SSD reads 25% more per token. That costs nothing at 2 GB/s, but on a slow disk (about 1 GB/s or less)
-  MTP is 31% slower: use `--no-mtp`.
+  MTP is 31% slower. The first-run measurement (`qwen4 tune`) turns it off there by itself; `--no-mtp` does the
+  same by hand.
 - Earlier versions of this table overstated the hit rate with MTP (81.5% at 8G). Each expert is now counted once.
 
 ## Correctness

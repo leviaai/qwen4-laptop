@@ -39,6 +39,7 @@ if [ "$WHAT" = engine ] || [ "$WHAT" = both ]; then
     [ "$cap" != none ] && args+=(--ram-budget "$cap")
     [ -n "${IO_LIMIT:-}" ] && args+=(--io-limit "$IO_LIMIT")
     [ "${WARM:-0}" = 1 ] || args+=(--no-warm)
+    args+=(--no-tune)   # rows measure the settings given here, not what tune.json picked
     # shellcheck disable=SC2206
     [ -n "${ENGINE_ARGS:-}" ] && args+=($ENGINE_ARGS)
     r=$("${PIN[@]}" ./qwen4 bench "${args[@]}" | tail -1)

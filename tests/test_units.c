@@ -23,6 +23,8 @@
 #include "../src/platform.h"
 #include "../src/sampler.h"
 #include "../src/tokenizer.h"
+#include "../src/cpu.h"
+#include "../src/tuner.h"
 
 static int failures = 0, section_start = 0;   // OK(): no failures since the section began
 #define OK() (failures == section_start ? "ok" : "FAILED (see above)")
@@ -474,6 +476,60 @@ static void test_ngram(void) {
     json_free(m.manifest);
 }
 
+// ---------------------------------------------------------------- self-tuner
+
+static void test_tuner(void) {
+    printf("self-tuner\n");
+    const int section_start = failures;
+    qw_tune a, b;
+    qw_tune_init(&a);
+    snprintf(a.cpu, sizeof a.cpu, "Some CPU \"X\" @ 3GHz");
+    a.threads = 6;
+    a.thread_gbs = 41.25;
+    snprintf(a.model, sizeof a.model, "C:\\Users\\Zo\xc3\xab \"q\"\\model\ttab");
+    a.budget = (size_t) 7 << 30;
+    a.mtp_max = 2;
+    a.prefetch = 0;
+    a.tok_s = 9.5;
+    char path[400];
+    snprintf(path, sizeof path, "%s" QW_PATH_SEP "sub" QW_PATH_SEP "tune.json", tmpdir);
+    CHECK(!qw_tune_save(&a, path), "cannot save %s", path);
+    CHECK(!qw_tune_load(&b, path), "cannot load %s", path);
+    CHECK(!strcmp(a.cpu, b.cpu) && !strcmp(a.model, b.model), "strings changed: [%s] [%s]", b.cpu, b.model);
+    CHECK(b.threads == 6 && b.budget == a.budget && b.mtp_max == 2 && b.prefetch == 0 && fabs(b.tok_s - 9.5) < 1e-9 && fabs(b.thread_gbs - 41.25) < 1e-9,
+          "numbers changed: %d %zu %d %d %g %g", b.threads, b.budget, b.mtp_max, b.prefetch, b.tok_s, b.thread_gbs);
+    // a file that is not ours, or from another version, reads as "not measured"
+    FILE *f = fopen(path, "wb");
+    fputs("{\"version\": 99, \"threads\": 4}", f);
+    fclose(f);
+    CHECK(qw_tune_load(&b, path) && b.threads == 0 && b.mtp_max == -1, "accepted another version");
+    f = fopen(path, "wb");
+    fputs("{\"version\": 1, \"threads\": 4, \"mtp_ma", f);
+    fclose(f);
+    CHECK(qw_tune_load(&b, path) && b.threads == 0, "accepted a cut-off file");
+    remove(path);
+    snprintf(path, sizeof path, "%s" QW_PATH_SEP "sub", tmpdir);
+#ifdef _WIN32
+    RemoveDirectoryA(path);
+#else
+    rmdir(path);
+#endif
+    printf("  tune.json round trip, other versions and cut-off files: %s\n", OK());
+
+    const int s2 = failures;
+    qw_cpu_init_kernels(0);
+    double gbs = 0;
+    const double t0 = qw_time();
+    const int n = qw_tune_threads(0, &gbs);
+    CHECK(n >= 1 && n <= qw_cpu_physical_count() && gbs > 0, "threads %d, %.1f GB/s", n, gbs);
+    // the pool starts again afterwards, as the engine does
+    qw_pool_init(2);
+    CHECK(qw_pool_size() == 2, "pool size %d after the tuner", qw_pool_size());
+    qw_pool_shutdown();
+    printf("  thread measurement picks %d of %d cores (%.1f GB/s, %.1fs): %s\n", n, qw_cpu_physical_count(), gbs, qw_time() - t0,
+           failures == s2 ? "ok" : "FAILED (see above)");
+}
+
 // ---------------------------------------------------------------- Ctrl-C and line input
 
 static void test_read_line(void) {
@@ -655,6 +711,7 @@ int main(int argc, char **argv) {
     test_json();
     test_experts();
     test_ngram();
+    test_tuner();
     test_read_line();
     test_interrupt();
     remove_tmpdir();

@@ -38,6 +38,9 @@ int qw_dec_next(qw_dec *d, qw_sampler *s, int32_t *out, int max, int (*stop)(voi
 const float *qw_dec_logits(const qw_dec *d);   // logits of the last fed position
 qw_dec_stats qw_dec_get_stats(const qw_dec *d);
 int qw_dec_mtp(const qw_dec *d);                // drafts per pass (0: MTP off)
+// change the drafts per pass, up to the mtp_max it was made with; only between generations (after
+// qw_ctx_reset and qw_dec_reset). Returns the value set.
+int qw_dec_set_mtp(qw_dec *d, int k);
 void qw_dec_reset_stats(qw_dec *d);
 void qw_dec_reset(qw_dec *d);                  // after qw_ctx_reset
 

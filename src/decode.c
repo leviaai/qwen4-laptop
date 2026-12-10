@@ -14,7 +14,7 @@ _Static_assert(QW_MTP_MAX + 1 <= MAXR, "a verify pass must fit one checkpointed 
 struct qw_dec {
     qw_ctx *c;
     qw_model *m;
-    int K, nv, H;
+    int K, K_alloc, nv, H;   // K drafts per pass now, at most K_alloc (the buffers were sized for it)
     float conf;
     float *L;            // [(K+1)][nv] verify logits; L[0] also holds the last fed position's logits
     float *dl;           // [nv] draft logits
@@ -30,7 +30,7 @@ struct qw_dec {
 qw_dec *qw_dec_new(qw_ctx *c, qw_model *m, int mtp_max, float mtp_conf, float *logits) {
     qw_dec *d = qw_alloc(sizeof *d);
     d->c = c; d->m = m;
-    d->K = QW_MAX(0, QW_MIN(mtp_max, QW_MTP_MAX));
+    d->K = d->K_alloc = QW_MAX(0, QW_MIN(mtp_max, QW_MTP_MAX));
     d->conf = mtp_conf;
     d->nv = m->hp.n_vocab;
     d->H = m->hp.hc * m->hp.n_embd;
@@ -54,6 +54,7 @@ void qw_dec_reset(qw_dec *d) { d->n_pend = 0; d->has_x = 0; }
 const float *qw_dec_logits(const qw_dec *d) { return d->L; }
 qw_dec_stats qw_dec_get_stats(const qw_dec *d) { return d->st; }
 int qw_dec_mtp(const qw_dec *d) { return d ? d->K : 0; }
+int qw_dec_set_mtp(qw_dec *d, int k) { d->K = QW_MAX(0, QW_MIN(k, d->K_alloc)); return d->K; }
 void qw_dec_reset_stats(qw_dec *d) { memset(&d->st, 0, sizeof d->st); }
 
 // remember rows [0, n) of the last forward's residuals at positions pos0.. as pending

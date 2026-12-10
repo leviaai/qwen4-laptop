@@ -36,7 +36,7 @@ V3      := $(BASE) -march=x86-64-v3 -mno-avx512f
 PLAIN_SRC := src/main.c src/cpu.c $(PLATFORM) src/kernels_scalar.c
 # everything else assumes AVX2 is present
 V3_SRC    := src/kernels_avx2.c src/json.c src/loader.c src/model.c src/tokenizer.c src/sampler.c \
-             src/experts.c src/ngram.c src/decode.c
+             src/experts.c src/ngram.c src/decode.c src/tuner.c
 
 PLAIN_OBJ := $(PLAIN_SRC:src/%.c=$(B)/%.o)
 V3_OBJ    := $(V3_SRC:src/%.c=$(B)/%.o)

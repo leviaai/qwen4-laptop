@@ -21,10 +21,12 @@
 #include "platform.h"
 #include "sampler.h"
 #include "tokenizer.h"
+#include "tuner.h"
 
 typedef struct {
     const char *cmd, *model_dir, *prompt, *prompt_file, *tokens_file, *dump_dir, *out_tokens, *system, *effort, *teacher, *kld_base;
     int n_gen, threads, ctx, raw, force_mmap, scalar, verbose, batch, no_stream, kld_chunks, bos, prefetch, mtp_max, no_warm;
+    int mtp_set, prefetch_set, no_tune, retune;   // set on the command line (they win over tune.json); tuner switches
     float mtp_conf;
     size_t ram_budget;
     double io_limit;
@@ -44,7 +46,7 @@ static size_t parse_size(const char *s) {
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: qwen4 [run|chat|bench|doctor|tokenize|kld] [options]\n"
+        "usage: qwen4 [run|chat|bench|tune|doctor|tokenize|kld] [options]\n"
         "  -m DIR            packed model folder (default: $QWEN4_MODEL or ~/.qwen4/model)\n"
         "  -p TEXT           prompt;  -f FILE  prompt from a file\n"
         "  -n N              tokens to generate (default 512)\n"
@@ -52,7 +54,7 @@ static void usage(void) {
         "  --effort E        reasoning effort: off (default), low, high, xhigh\n"
         "  --system TEXT     system message\n"
         "  --raw             no chat template: the prompt is sent as is\n"
-        "  -t N              threads (default: one per physical core)\n"
+        "  -t N              threads (default: measured on the first run, see tune)\n"
         "  --ram-budget SIZE cap all RAM the engine allocates (e.g. 8G); experts beyond it stream from the SSD\n"
         "  --io-limit RATE   cap SSD read speed (e.g. 500M) to simulate slower disks\n"
         "  --no-mtp          turn off MTP speculative decoding (on by default: same output, fewer passes;\n"
@@ -60,7 +62,10 @@ static void usage(void) {
         "  --mtp-max K       draft up to K tokens per pass (default 3, max 6)   --mtp-conf P  draft only while p(top-1) >= P (0.65)\n"
         "  --no-warm         do not preload the experts that were hot in the last run (cold benchmarks)\n"
         "  --prefetch        read the next layer's predicted experts early (off by default: slower on the SSDs measured so far)\n"
-        "  --ctx N           context length (default 8192, max 32768)\n");
+        "  --ctx N           context length (default 8192, max 32768)\n"
+        "  tune              measure this machine again: threads, MTP drafts and prefetch (the first run of\n"
+        "                    run, chat or bench does it once; saved in tune.json; options above still win)\n"
+        "  --no-tune         use the built-in defaults instead of tune.json (also QWEN4_NO_TUNE=1)\n");
     exit(1);
 }
 
@@ -111,12 +116,14 @@ static void parse(opts *o, int argc, char **argv) {
         else if (!strcmp(a, "--chunks")) o->kld_chunks = atoi(NEXT());
         else if (!strcmp(a, "--bos")) o->bos = atoi(NEXT());
         else if (!strcmp(a, "--mmap")) o->force_mmap = 1;
-        else if (!strcmp(a, "--no-prefetch")) o->prefetch = 0;
-        else if (!strcmp(a, "--prefetch")) o->prefetch = 1;
-        else if (!strcmp(a, "--mtp")) o->mtp_max = o->mtp_max ? o->mtp_max : 3;
-        else if (!strcmp(a, "--no-mtp")) o->mtp_max = 0;
+        else if (!strcmp(a, "--no-prefetch")) { o->prefetch = 0; o->prefetch_set = 1; }
+        else if (!strcmp(a, "--prefetch")) { o->prefetch = 1; o->prefetch_set = 1; }
+        else if (!strcmp(a, "--mtp")) { o->mtp_max = o->mtp_max ? o->mtp_max : 3; o->mtp_set = 1; }
+        else if (!strcmp(a, "--no-mtp")) { o->mtp_max = 0; o->mtp_set = 1; }
         else if (!strcmp(a, "--no-warm")) o->no_warm = 1;
-        else if (!strcmp(a, "--mtp-max")) o->mtp_max = atoi(NEXT());
+        else if (!strcmp(a, "--mtp-max")) { o->mtp_max = atoi(NEXT()); o->mtp_set = 1; }
+        else if (!strcmp(a, "--no-tune")) o->no_tune = 1;
+        else if (!strcmp(a, "--retune")) o->retune = 1;
         else if (!strcmp(a, "--mtp-conf")) o->mtp_conf = (float) atof(NEXT());
         else if (!strcmp(a, "--scalar")) o->scalar = 1;
         else if (!strcmp(a, "--batch")) o->batch = atoi(NEXT());
@@ -216,11 +223,137 @@ static size_t model_bytes(const char *dir) {
 }
 
 // Without --ram-budget: keep everything memory-mapped when the whole model fits in free RAM with room
-// to spare, otherwise stream experts and n-gram rows from the SSD within what is free (minus 1 GB).
+// to spare, otherwise stream experts and n-gram rows from the SSD within what is free, minus a margin:
+// 1 GB on Linux, 2 GB on Windows, whose desktop and memory compression move "free" around more (SPEC.md).
 static size_t auto_budget(const char *dir) {
+#ifdef _WIN32
+    const size_t margin = 2ull << 30;
+#else
+    const size_t margin = 1ull << 30;
+#endif
     const size_t avail = qw_mem_available(), need = model_bytes(dir) + (2ull << 30);
     if (!avail || avail >= need) return 0;
-    return avail > (3ull << 30) ? avail - (1ull << 30) : avail;
+    return avail > margin + (2ull << 30) ? avail - margin : avail;
+}
+
+// ---------------------------------------------------------------- self-tuner (tuner.h)
+
+static qw_tune g_tune;
+static char g_tune_path[1100];
+static int g_tune_gen;   // measure MTP and prefetch once the model is loaded
+
+// RAM budgets count as the same within 20% (the automatic one follows the free RAM of the moment)
+static int budget_close(size_t a, size_t b) {
+    if (!a || !b) return a == b;
+    const double r = (double) a / (double) b;
+    return r > 0.8 && r < 1.25;
+}
+
+// greedy tokens per second over one slice of the benchmark document, from a fresh context
+static double tune_run(engine *e, qw_sampler *smp, const int32_t *toks, int n, int slice, int k, int prefetch, int batch) {
+    enum { SLICE = 48, GEN = 32 };
+    qw_ctx_reset(e->ctx);
+    qw_dec_reset(e->dec);
+    qw_dec_set_mtp(e->dec, k);
+    qw_ctx_set_prefetch(e->ctx, prefetch);
+    const int off = n > SLICE ? (slice * SLICE) % (n - SLICE) : 0;
+    if (qw_dec_feed(e->dec, toks + off, QW_MIN(SLICE, n), batch)) QW_DIE("forward failed");
+    const double t0 = qw_time();
+    int ng = 0;
+    while (ng < GEN) {
+        int32_t buf[QW_DEC_MAX_OUT];
+        const int got = qw_dec_next(e->dec, smp, buf, QW_MIN(GEN - ng, QW_DEC_MAX_OUT), NULL, NULL);
+        if (got < 0) QW_DIE("forward failed");
+        ng += got;
+    }
+    return ng / (qw_time() - t0);
+}
+
+// Short greedy generations at each MTP draft length (and with prefetch when experts stream from the
+// SSD), each on another slice of the benchmark document so that its experts are not all cached already;
+// every setting runs twice, in opposite orders, and keeps its better run.
+static void tune_generation(engine *e, const opts *o, const char *dir, size_t budget, int streaming) {
+    g_tune_gen = 0;
+    fprintf(stderr, "qwen4: measuring generation with this disk and RAM budget (once; about a minute)\n");
+    const int cap = (int) strlen(qw_bench_prompt) + 16;
+    int32_t *toks = malloc(sizeof(int32_t) * (size_t) cap);
+    const int n = qw_tokenize(e->tok, qw_bench_prompt, 0, toks, cap);
+    qw_sampler_params gp = { 0 };
+    gp.repeat_penalty = 1.0f;
+    qw_sampler *smp = qw_sampler_new(gp, e->m.hp.n_vocab);
+    const int kmax = qw_dec_mtp(e->dec);
+    int ks[QW_MTP_MAX + 1], nk = 0;
+    for (int k = QW_MIN(kmax, 3); k >= 0; k--) ks[nk++] = k;
+    int pf = 0;
+    int slice = 0;
+    tune_run(e, smp, toks, n, slice++, ks[0], pf, o->batch);   // warm-up: first reads, threads, cache
+    double speed[QW_MTP_MAX + 1] = { 0 };
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < nk; i++) {
+            const int j = pass ? nk - 1 - i : i;
+            speed[j] = QW_MAX(speed[j], tune_run(e, smp, toks, n, slice++, ks[j], pf, o->batch));
+        }
+    int best = 0;
+    for (int i = 0; i < nk; i++) {
+        fprintf(stderr, "  MTP %d drafts: %.2f tok/s\n", ks[i], speed[i]);
+        if (speed[i] > speed[best]) best = i;
+    }
+    double tok_s = speed[best];
+    if (streaming) {
+        double with = 0;
+        for (int r = 0; r < 2; r++) with = QW_MAX(with, tune_run(e, smp, toks, n, slice++, ks[best], 1, o->batch));
+        fprintf(stderr, "  prefetch on: %.2f tok/s\n", with);
+        pf = with > 1.03 * tok_s;   // only when clearly faster: it costs SSD reads
+        if (pf) tok_s = with;
+    }
+    // back to a fresh state with the chosen settings
+    qw_ctx_reset(e->ctx);
+    qw_dec_reset(e->dec);
+    qw_dec_set_mtp(e->dec, ks[best]);
+    qw_ctx_set_prefetch(e->ctx, pf);
+    qw_dec_reset_stats(e->dec);
+    qw_experts_reset_stats(e->m.experts);
+    qw_sampler_free(smp);
+    free(toks);
+    snprintf(g_tune.model, sizeof g_tune.model, "%s", dir);
+    g_tune.budget = budget;
+    g_tune.mtp_max = ks[best];
+    g_tune.prefetch = pf;
+    g_tune.tok_s = tok_s;
+    if (qw_tune_save(&g_tune, g_tune_path)) fprintf(stderr, "qwen4: cannot write %s\n", g_tune_path);
+    fprintf(stderr, "qwen4: using MTP %d drafts, prefetch %s (saved in %s)\n", ks[best], pf ? "on" : "off", g_tune_path);
+}
+
+static size_t auto_budget(const char *dir);
+
+// Before the engine starts: threads from tune.json (measured now if missing, or made on another CPU);
+// MTP and prefetch from it when it was measured with this model folder and a similar RAM budget,
+// otherwise measured once the model is loaded. Options given on the command line always win.
+static void tune_prepare(opts *o) {
+    if (!qw_tune_path(g_tune_path, sizeof g_tune_path)) return;
+    char cpu[64];
+    qw_cpu_brand(cpu, sizeof cpu);
+    if (qw_tune_load(&g_tune, g_tune_path) || strcmp(g_tune.cpu, cpu)) {
+        qw_tune_init(&g_tune);
+        snprintf(g_tune.cpu, sizeof g_tune.cpu, "%s", cpu);
+    }
+    if (o->retune || !g_tune.threads) {
+        fprintf(stderr, "qwen4: measuring this machine (once; `qwen4 tune` measures again)\n");
+        g_tune.threads = qw_tune_threads(1, &g_tune.thread_gbs);
+        fprintf(stderr, "qwen4: using %d threads\n", g_tune.threads);
+        if (qw_tune_save(&g_tune, g_tune_path)) fprintf(stderr, "qwen4: cannot write %s\n", g_tune_path);
+    }
+    if (o->threads <= 0) o->threads = g_tune.threads;
+    char defdir[1024];
+    const char *dir = model_dir(o, defdir, sizeof defdir);
+    const size_t budget = o->ram_budget ? o->ram_budget : o->force_mmap ? 0 : auto_budget(dir);
+    const int same = !o->retune && g_tune.mtp_max >= 0 && !strcmp(g_tune.model, dir) && budget_close(g_tune.budget, budget);
+    if (same) {
+        if (!o->mtp_set) o->mtp_max = g_tune.mtp_max;
+        if (!o->prefetch_set) o->prefetch = g_tune.prefetch == 1;
+    } else if (!o->mtp_set && !o->prefetch_set) {
+        g_tune_gen = 1;   // either option on the command line means "don't measure": tune.json keeps only measured settings
+    }
 }
 
 static void engine_open(engine *e, const opts *o) {
@@ -288,6 +421,7 @@ static void engine_open(engine *e, const opts *o) {
         const int nw = o->no_warm ? 0 : qw_experts_warm(e->m.experts, e->hot_path);
         if (nw && o->verbose) fprintf(stderr, "qwen4: warming %d experts from the last run\n", nw);
     }
+    if (g_tune_gen) tune_generation(e, o, dir, budget, xp.direct);
     if (o->verbose)
         fprintf(stderr, "qwen4: loaded in %.1fs, kernels %s, %d threads, experts %s (%d cache slots), RAM allocated %.2f GB + backbone %.2f GB\n",
                 qw_time() - t0, qw_k.name, nth, xp.direct ? "direct" : "mmap", qw_experts_get_stats(e->m.experts).slots,
@@ -849,6 +983,23 @@ static int cmd_doctor(const opts *o) {
     return bad ? 1 : 0;
 }
 
+// qwen4 tune: measure again and show the result
+static int cmd_tune(opts *o) {
+    char defdir[1024];
+    const char *dir = model_dir(o, defdir, sizeof defdir);
+    if (model_bytes(dir)) {
+        engine e;
+        engine_open(&e, o);
+        engine_close(&e);
+    } else {
+        printf("no model at %s: measured the threads only\n", dir);
+    }
+    printf("threads %d (%.1f GB/s on the test workload)", g_tune.threads, g_tune.thread_gbs);
+    if (g_tune.mtp_max >= 0) printf(", MTP %d drafts, prefetch %s, %.2f tok/s", g_tune.mtp_max, g_tune.prefetch ? "on" : "off", g_tune.tok_s);
+    printf("\nsaved in %s\n", g_tune_path);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     qw_platform_init();
     if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version"))) { printf("qwen4 %s\n", QW_VERSION); return 0; }
@@ -858,6 +1009,13 @@ int main(int argc, char **argv) {
     opts o;
     parse(&o, argc, argv);
     qw_cpu_init_kernels(o.scalar);
+    if (!strcmp(o.cmd, "tune")) { o.retune = 1; o.no_tune = 0; o.threads = 0; o.mtp_set = o.prefetch_set = 0; o.mtp_max = 3; }
+    // the tuner serves the user-facing commands, not the developer modes, which must stay reproducible
+    const int user_cmd = !strcmp(o.cmd, "run") || !strcmp(o.cmd, "chat") || !strcmp(o.cmd, "bench") || !strcmp(o.cmd, "tune");
+    const char *nt = getenv("QWEN4_NO_TUNE");
+    if (user_cmd && !o.no_tune && !(nt && *nt && strcmp(nt, "0")) && !o.tokens_file && !o.dump_dir && !o.teacher && !o.scalar)
+        tune_prepare(&o);
+    if (!strcmp(o.cmd, "tune")) return cmd_tune(&o);
     if (!strcmp(o.cmd, "run")) return cmd_run(&o);
     if (!strcmp(o.cmd, "chat")) return cmd_chat(&o);
     if (!strcmp(o.cmd, "bench")) return cmd_bench(&o);

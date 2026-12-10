@@ -520,6 +520,7 @@ static struct {
     atomic_int next;         // next task index
     atomic_int done;         // workers finished with the current job
     atomic_int sleeping;
+    int gen0;                // the generation when the workers started: they wait for the next one
     int stop;
     qw_task_fn fn;
     void *ctx;
@@ -536,7 +537,7 @@ static void pool_work(int thread) {
 
 static unsigned __stdcall pool_main(void *arg) {
     const int id = (int) (intptr_t) arg;
-    int seen = 0;
+    int seen = P.gen0;
     for (;;) {
         int spins = 0;
         while (atomic_load_explicit(&P.gen, memory_order_acquire) == seen) {
@@ -558,6 +559,8 @@ static unsigned __stdcall pool_main(void *arg) {
 void qw_pool_init(int n) {
     if (n < 1) n = 1;
     P.n = n;
+    P.stop = 0;   // a pool can be started again after qw_pool_shutdown (the tuner does)
+    P.gen0 = atomic_load(&P.gen);
     InitializeSRWLock(&P.mu);
     InitializeConditionVariable(&P.cv);
     P.threads = calloc((size_t) n, sizeof(HANDLE));

@@ -26,6 +26,9 @@ have not yet been checked with the model. Still missing for v1:
 
 ## Step 1. Windows port (no model needed)
 
+**Done 10 Dec** on `windows-port`, CI green (docs/PROGRESS.md). What needs the model moves to step 5. The build
+makes `qwen4.exe` and needs no CMake. Defender is handled by install.ps1's exclusion hint, not by `doctor`.
+
 On a branch `windows-port`, made from `review-fixes`.
 
 1. **`src/platform_win.c`**, implementing `platform.h`:
@@ -68,6 +71,9 @@ On a branch `windows-port`, made from `review-fixes`.
 **Exit:** CI is green on Ubuntu and Windows. `qwen4.exe --version` and `qwen4.exe doctor` run on the laptop.
 
 ## Step 2. Basic self-tuner (no model needed to write it; tuned in step 5)
+
+**Done 10 Dec** on `windows-port`: `qwen4 tune`, `--no-tune`, tune.json (docs/PROGRESS.md). The thread half is
+tested on the laptop. The MTP and prefetch half runs only with the model, so step 5 checks it.
 
 `src/tuner.c`. It runs on first start or with `--retune`, and writes `tune.json` in the data folder. It chooses:
 - **Math threads:** times a fixed matrix workload at several thread counts. On hybrid CPUs it compares
@@ -128,7 +134,7 @@ updated; the laptop's USB drive holds `base.kld` and the dumps.
 
 1. **Free space on C:** at least 40 GB free (17 GB today), for the 35 GB packed model and builds. The 36 GB GGUF,
    `base.kld` and the dumps stay on the USB drive.
-2. **Python:** `winget install Python.Python.3.12`.
+2. **Python:** already there (Anaconda Python 3.12, found by install.ps1 through `py -3`). Nothing to do.
 3. **Settings:** power mode "Best performance" while measuring. Leave Defender as it is, since step 5 measures
    with and without an exclusion.
 
