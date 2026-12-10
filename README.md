@@ -26,7 +26,7 @@ Everything goes in `~/.qwen4` (set `QWEN4_HOME` to use another drive).
 ## Use
 
 ```bash
-qwen4 chat                                   # terminal chat
+qwen4 chat                                   # terminal chat (Ctrl-C stops an answer)
 qwen4 run -p "Explain RAID 5 in two lines"   # one-shot prompt
 qwen4 doctor                                 # can this machine run it, and how
 qwen4 bench                                  # 512-token prompt + 256 generated tokens
@@ -87,7 +87,8 @@ Details are in [docs/PROGRESS.md](docs/PROGRESS.md).
 
 ```bash
 make            # ./qwen4 (gcc or clang, C11, no dependencies)
-make test       # kernel tests, tokenizer, golden layers
+make test       # kernel and unit tests; with the model also the tokenizer and golden layers
+make asan       # the model-free tests under AddressSanitizer + UBSan (make tsan: ThreadSanitizer)
 make release    # dist/qwen4-linux-x64, fully static
 python3 tools/repack.py SPLIT1.gguf SPLIT2.gguf ~/.qwen4/model
 ```

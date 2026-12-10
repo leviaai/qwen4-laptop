@@ -11,6 +11,12 @@
 #include "model.h"
 #include "sampler.h"
 
+// Most drafts per round. A verify pass runs x and the drafts (MTP_MAX + 1 tokens), which must stay below
+// QW_STREAM_MIN_T: a bigger pass would take the prefill path, and its misses would not fill the cache.
+#define QW_MTP_MAX (QW_STREAM_MIN_T - 2)
+// Most tokens one qw_dec_next call returns: the first token after a feed, the drafts, and one more.
+#define QW_DEC_MAX_OUT (QW_MTP_MAX + 2)
+
 typedef struct {
     uint64_t rounds, drafted, accepted, emitted;
     double t_draft, t_verify;
@@ -24,7 +30,8 @@ void qw_dec_free(qw_dec *d);
 // Run tokens through the model (prompt or a turn), batch tokens per forward. The last token's logits
 // are kept for the next qw_dec_next.
 int qw_dec_feed(qw_dec *d, const int32_t *toks, int n, int batch);
-// Sample the next tokens: writes 1 .. mtp_max+1 tokens to out (at most max) and returns how many.
+// Sample the next tokens: writes 1 .. mtp_max+2 tokens to out (never more than max; size out for
+// QW_DEC_MAX_OUT) and returns how many.
 // Stops after a token for which stop(tok) is true. The last returned token is not in the context yet:
 // the next qw_dec_next or qw_dec_feed runs it first (so a conversation keeps its end-of-turn token).
 int qw_dec_next(qw_dec *d, qw_sampler *s, int32_t *out, int max, int (*stop)(void *, int32_t), void *ud);

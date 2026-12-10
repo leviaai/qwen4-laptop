@@ -1,0 +1,566 @@
+// Unit tests that need no model: sampler, chat template, JSON parser (with fuzzing), expert cache,
+// n-gram row cache, Ctrl-C and line input. Run by `make test`; `make asan` and `make tsan` run them
+// again under AddressSanitizer + UBSan and ThreadSanitizer.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "../src/common.h"
+#include "../src/decode.h"
+#include "../src/experts.h"
+#include "../src/json.h"
+#include "../src/model.h"
+#include "../src/ngram.h"
+#include "../src/platform.h"
+#include "../src/sampler.h"
+#include "../src/tokenizer.h"
+
+static int failures = 0, section_start = 0;   // OK(): no failures since the section began
+#define OK() (failures == section_start ? "ok" : "FAILED (see above)")
+#define CHECK(c, ...) do { if (!(c)) { failures++; printf("    FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static uint64_t rng = 0x9E3779B97F4A7C15ull;
+static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t) (rng >> 16); }
+
+static char tmpdir[256];
+
+static double cpu_seconds(void) {
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + 1e-6 * (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+}
+
+// ---------------------------------------------------------------- sampler
+
+// The sampler as it was before the heap top-k (selection sort), as the reference: on logits without
+// ties the new one must pick exactly the same tokens from the same random stream.
+static uint64_t ref_rng;
+static double ref_rnd01(void) {
+    ref_rng ^= ref_rng << 13; ref_rng ^= ref_rng >> 7; ref_rng ^= ref_rng << 17;
+    return (double) (ref_rng >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static int32_t ref_sample(const qw_sampler_params *p, const float *logits, int n, int32_t *idx, float *prob) {
+    if (p->temperature <= 0.0f) return qw_argmax(logits, n);
+    int k = p->top_k > 0 ? p->top_k : 1000;
+    if (k > n) k = n;
+    for (int i = 0; i < n; i++) idx[i] = i;
+    for (int i = 0; i < k && i < n; i++) {
+        int best = i;
+        for (int j = i + 1; j < n; j++) if (logits[idx[j]] > logits[idx[best]]) best = j;
+        int32_t t = idx[i]; idx[i] = idx[best]; idx[best] = t;
+    }
+    const float mx = logits[idx[0]];
+    double sum = 0;
+    for (int i = 0; i < k; i++) { prob[i] = expf((logits[idx[i]] - mx) / p->temperature); sum += prob[i]; }
+    for (int i = 0; i < k; i++) prob[i] = (float) (prob[i] / sum);
+    if (p->min_p > 0) {
+        const float floor = prob[0] * p->min_p;
+        int keep = 1;
+        while (keep < k && prob[keep] >= floor) keep++;
+        k = keep;
+    }
+    if (p->top_p > 0 && p->top_p < 1.0f) {
+        double c = 0;
+        int keep = 0;
+        while (keep < k) { c += prob[keep++]; if (c >= p->top_p) break; }
+        k = keep;
+    }
+    double tot = 0;
+    for (int i = 0; i < k; i++) tot += prob[i];
+    double r = ref_rnd01() * tot;
+    for (int i = 0; i < k; i++) { r -= prob[i]; if (r <= 0) return idx[i]; }
+    return idx[k - 1];
+}
+
+// distinct logits (a shuffled ramp in steps of 1/64, exact in float), so there are no ties
+static void random_logits(float *v, int n) {
+    for (int i = 0; i < n; i++) v[i] = (float) i / 64.0f - 20.0f;
+    for (int i = n - 1; i > 0; i--) { int j = (int) (rnd() % (uint32_t) (i + 1)); float t = v[i]; v[i] = v[j]; v[j] = t; }
+}
+
+static void test_sampler(void) {
+    printf("sampler\n");
+    section_start = failures;
+    const int n = 4096;
+    float *l = malloc(sizeof(float) * n), *l2 = malloc(sizeof(float) * n), *prob = malloc(sizeof(float) * n);
+    int32_t *idx = malloc(sizeof(int32_t) * n);
+    const struct { int top_k; float temp, top_p, min_p; int reps; } cfg[] = {
+        { 20, 0.7f, 0.8f, 0.0f, 200 },  // the defaults
+        { 1, 0.7f, 1.0f, 0.0f, 50 },
+        { 5, 1.5f, 1.0f, 0.0f, 100 },
+        { 0, 1.0f, 0.95f, 0.0f, 20 },   // --top-k 0: the 1000 best
+        { 50, 2.0f, 1.0f, 0.05f, 100 },
+        { 4096, 30.0f, 1.0f, 0.0f, 5 }, // k = the whole vocabulary
+        { 20, 0.0f, 1.0f, 0.0f, 50 },   // greedy
+    };
+    int bad = 0, total = 0;
+    for (size_t c = 0; c < sizeof cfg / sizeof cfg[0]; c++) {
+        qw_sampler_params p = { 0 };
+        p.temperature = cfg[c].temp; p.top_k = cfg[c].top_k; p.top_p = cfg[c].top_p; p.min_p = cfg[c].min_p;
+        p.repeat_penalty = 1.0f; p.seed = 12345 + c;
+        qw_sampler *s = qw_sampler_new(p, n);
+        ref_rng = p.seed;
+        for (int r = 0; r < cfg[c].reps; r++) {
+            random_logits(l, n);
+            memcpy(l2, l, sizeof(float) * n);
+            const int32_t a = qw_sampler_sample(s, l), b = ref_sample(&p, l2, n, idx, prob);
+            bad += a != b;
+            total++;
+        }
+        qw_sampler_free(s);
+    }
+    CHECK(!bad, "%d of %d sampled tokens differ from the selection-sort sampler", bad, total);
+    printf("  same tokens as the old sampler on %d draws over 7 settings: %s\n", total, bad ? "NO" : "ok");
+
+    // ties: 9 tokens share the top logit; with top_k 4 the candidates are the 4 lowest ids among them
+    for (int i = 0; i < n; i++) l[i] = -5.0f;
+    const int tied[9] = { 4000, 17, 2500, 3, 999, 64, 1234, 8, 77 };
+    for (int i = 0; i < 9; i++) l[tied[i]] = 3.0f;
+    qw_sampler_params p = { 0 };
+    p.temperature = 1.0f; p.top_k = 4; p.top_p = 1.0f; p.repeat_penalty = 1.0f; p.seed = 7;
+    qw_sampler *s = qw_sampler_new(p, n);
+    int seen[4] = { 0 }, other = 0;
+    const int want[4] = { 3, 8, 17, 64 };
+    for (int r = 0; r < 400; r++) {
+        memcpy(l2, l, sizeof(float) * n);
+        const int32_t t = qw_sampler_sample(s, l2);
+        int hit = 0;
+        for (int k = 0; k < 4; k++) if (t == want[k]) { seen[k]++; hit = 1; }
+        other += !hit;
+    }
+    qw_sampler_free(s);
+    CHECK(!other && seen[0] && seen[1] && seen[2] && seen[3], "tied logits: candidates are not the lowest ids (other %d)", other);
+    printf("  tied logits resolved by lowest token id: %s\n", other ? "NO" : "ok");
+
+    // speed at the real vocabulary size (information only: timings vary by machine)
+    const int nv = 248320;
+    float *big = malloc(sizeof(float) * nv), *big2 = malloc(sizeof(float) * nv), *bprob = malloc(sizeof(float) * nv);
+    int32_t *bidx = malloc(sizeof(int32_t) * nv);
+    random_logits(big, nv);
+    for (int c = 0; c < 2; c++) {
+        qw_sampler_params q = { 0 };
+        q.temperature = 0.7f; q.top_k = c ? 0 : 20; q.top_p = 0.8f; q.repeat_penalty = 1.0f;
+        qw_sampler *sv = qw_sampler_new(q, nv);
+        const int reps = c ? 3 : 20;
+        double t0 = qw_time();
+        for (int r = 0; r < reps; r++) { memcpy(big2, big, sizeof(float) * nv); qw_sampler_sample(sv, big2); }
+        const double t_new = (qw_time() - t0) / reps;
+        const int ref_reps = c ? 1 : 5;
+        t0 = qw_time();
+        for (int r = 0; r < ref_reps; r++) ref_sample(&q, big, nv, bidx, bprob);
+        const double t_old = (qw_time() - t0) / ref_reps;
+        printf("  vocabulary %d, --top-k %-4d: %.2f ms per token (selection sort: %.1f ms)\n", nv, q.top_k, 1e3 * t_new, 1e3 * t_old);
+        qw_sampler_free(sv);
+    }
+    free(big); free(big2); free(bprob); free(bidx);
+    free(l); free(l2); free(prob); free(idx);
+}
+
+// ---------------------------------------------------------------- chat template
+
+static void test_chat_format(void) {
+    printf("chat template\n");
+    section_start = failures;
+    const char *roles[1] = { "user" }, *msgs[1] = { "Hello there" };
+    char buf[1024];
+    const int len = qw_chat_format("Be brief.", roles, msgs, 1, "off", buf, sizeof buf);
+    CHECK(len > 0 && (size_t) len == strlen(buf), "length %d vs strlen %zu", len, strlen(buf));
+    CHECK(strstr(buf, "<|im_start|>system\nBe brief.<|im_end|>") != NULL, "system turn missing: %s", buf);
+    CHECK(len >= 15 && !strcmp(buf + len - 15, "<think></think>"), "effort off must end with an empty think block");
+    // exact fit, one byte short, no room at all
+    char *exact = malloc((size_t) len + 1);
+    CHECK(qw_chat_format("Be brief.", roles, msgs, 1, "off", exact, (size_t) len + 1) == len && !strcmp(exact, buf), "exact fit failed");
+    memset(exact, 'X', (size_t) len + 1);
+    CHECK(qw_chat_format("Be brief.", roles, msgs, 1, "off", exact, (size_t) len) == -1, "too small must return -1");
+    CHECK(exact[0] == 0, "too small must leave an empty string, got '%.10s'", exact);
+    char canary = 'Z';
+    CHECK(qw_chat_format(NULL, roles, msgs, 1, "high", &canary, 0) == -1 && canary == 'Z', "buflen 0 must not write");
+    free(exact);
+    printf("  formats, fits exactly, fails cleanly when too small: %s\n", OK());
+}
+
+// ---------------------------------------------------------------- JSON
+
+static const char *sample_json =
+    "{\"format_version\": 1, \"model\": \"Qwen4 \\u00e9 \\ud83d\\ude00\", \"hparams\": {\"block_count\": 40,"
+    " \"mult\": [11400714819323198485, 2654435761], \"eps\": 1e-06, \"neg\": -42, \"ok\": true, \"none\": null},"
+    " \"tensors\": [{\"name\": \"a\", \"shape\": [2048, 4], \"offset\": 123456789012}, {\"name\": \"b\\n\\\"q\\\"\"}]}";
+
+static void test_json(void) {
+    printf("json\n");
+    section_start = failures;
+    char err[128];
+    json *j = json_parse(sample_json, err, sizeof err);
+    CHECK(j != NULL, "sample did not parse: %s", err);
+    if (j) {
+        const json *hp = json_get(j, "hparams");
+        CHECK(json_int(json_get(hp, "block_count"), 0) == 40, "block_count");
+        CHECK((uint64_t) json_int(json_at(json_get(hp, "mult"), 0), 0) == 11400714819323198485ull, "64-bit integer not exact");
+        CHECK(json_int(json_get(hp, "neg"), 0) == -42, "negative integer");
+        CHECK(fabs(json_num(json_get(hp, "eps"), 0) - 1e-6) < 1e-12, "float");
+        CHECK(json_int(json_get(hp, "ok"), 0) == 1 && json_get(hp, "none")->kind == JSON_NULL, "bool/null");
+        CHECK(!strcmp(json_str(json_get(j, "model"), ""), "Qwen4 \xc3\xa9 \xf0\x9f\x98\x80"), "\\u escapes and surrogate pair");
+        const json *t = json_get(j, "tensors");
+        CHECK(json_len(t) == 2 && json_int(json_get(json_at(t, 0), "offset"), 0) == 123456789012ll, "array / big offset");
+        CHECK(!strcmp(json_str(json_get(json_at(t, 1), "name"), ""), "b\n\"q\""), "string escapes");
+        json_free(j);
+    }
+    // malformed input: rejected without reading past the end (ASan checks this in make asan)
+    const char *bad[] = { "\"abc\\", "\"\\u12\"", "\"\\u12", "\"\\ud83d\\u12\"", "[1, 2", "{\"a\" 1}", "{\"a\": }", "\"open", "", "[", "{", "-" , "tru" };
+    int rejected = 0;
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        json *b = json_parse(bad[i], err, sizeof err);
+        // a lone "-" parses as the number 0 (strtod reads nothing): accepted, but never out of bounds
+        if (!b) rejected++;
+        json_free(b);
+    }
+    CHECK(rejected >= (int) (sizeof bad / sizeof bad[0]) - 1, "malformed inputs accepted: %d of %zu rejected", rejected, sizeof bad / sizeof bad[0]);
+    // nesting: 64 levels parse, 65 are refused
+    char deep[300];
+    for (int d = 64; d <= 65; d++) {
+        int k = 0;
+        for (int i = 0; i < d; i++) deep[k++] = '[';
+        for (int i = 0; i < d; i++) deep[k++] = ']';
+        deep[k] = 0;
+        json *b = json_parse(deep, err, sizeof err);
+        CHECK((b != NULL) == (d == 64), "nesting %d: %s", d, b ? "accepted" : err);
+        json_free(b);
+    }
+    char *huge = malloc(200001);
+    memset(huge, '[', 200000); huge[200000] = 0;
+    json_free(json_parse(huge, err, sizeof err));   // must not exhaust the stack
+    free(huge);
+
+    // fuzz: mutate the sample many times; any out-of-bounds read or leak of control shows under ASan
+    const size_t len = strlen(sample_json);
+    char *m = malloc(len + 1);
+    const char pool[] = "{}[]\":,\\u0123456789abcdefABCDEF-+.eEtrnfl \t\n\x01\xff";
+    int parsed = 0;
+    for (int it = 0; it < 20000; it++) {
+        memcpy(m, sample_json, len + 1);
+        size_t ml = len;
+        const int edits = 1 + (int) (rnd() % 4);
+        for (int e = 0; e < edits && ml; e++) {
+            const size_t at = rnd() % ml;
+            switch (rnd() % 3) {
+                case 0: m[at] = pool[rnd() % (sizeof pool - 1)]; break;           // replace
+                case 1: memmove(m + at, m + at + 1, ml - at); ml--; break;        // delete
+                case 2: m[at] = 0; ml = at; break;                                // truncate
+            }
+        }
+        json *f = json_parse(m, err, sizeof err);
+        parsed += f != NULL;
+        json_free(f);
+    }
+    free(m);
+    printf("  sample, escapes, 64-bit integers, malformed input, nesting limit, 20000 fuzzed inputs (%d parsed): %s\n",
+           parsed, OK());
+}
+
+// ---------------------------------------------------------------- expert cache (direct mode, fake model)
+
+#define XL 2        // layers
+#define XE 32       // experts per layer
+#define XBLOB 8192  // blob bytes (4 KB multiple, as repack.py pads them)
+
+static qw_model xm;
+
+static uint8_t blob_byte(int key, int i) { return (uint8_t) (key * 31 + i * 7 + (i >> 9)); }
+
+static void make_expert_model(void) {
+    memset(&xm, 0, sizeof xm);
+    snprintf(xm.dir, sizeof xm.dir, "%s", tmpdir);
+    xm.hp.n_layer = xm.hp.n_layer_all = XL;
+    xm.hp.n_expert = XE;
+    for (int il = 0; il < XL; il++) { xm.layers[il].ex_blob = XBLOB; xm.layers[il].ex_offset = (int64_t) il * XE * XBLOB; }
+    char path[512];
+    snprintf(path, sizeof path, "%s/experts.bin", tmpdir);
+    FILE *f = fopen(path, "wb");
+    uint8_t *b = malloc(XBLOB);
+    for (int key = 0; key < XL * XE; key++) {
+        for (int i = 0; i < XBLOB; i++) b[i] = blob_byte(key, i);
+        fwrite(b, 1, XBLOB, f);
+    }
+    free(b);
+    fclose(f);
+}
+
+static int blob_ok(const uint8_t *p, int layer, int id) {
+    const int key = layer * XE + id;
+    for (int i = 0; i < XBLOB; i += 61) if (p[i] != blob_byte(key, i)) return 0;
+    return p[XBLOB - 1] == blob_byte(key, XBLOB - 1);
+}
+
+static qw_experts *open_experts(int n_cached, double io_limit) {
+    qw_experts_params p = { 1, (size_t) n_cached * XBLOB, 2, 1, io_limit };
+    return qw_experts_open(&xm, p);
+}
+
+static void test_experts(void) {
+    printf("expert cache\n");
+    section_start = failures;
+    make_expert_model();
+    CHECK(qw_experts_ring_bytes(&xm) == 48u * XBLOB + 4096u, "ring bytes %zu", qw_experts_ring_bytes(&xm));
+
+    qw_experts *x = open_experts(8, 0);
+    // repeats inside one request (an MTP verify) count once: 3 distinct misses, no hits
+    const int ids1[6] = { 5, 6, 5, 7, 6, 5 };
+    qw_experts_reset_stats(x);
+    qw_experts_request(x, 1, ids1, 6);
+    for (int i = 0; i < 6; i++) CHECK(blob_ok(qw_experts_get(x, 1, ids1[i]), 1, ids1[i]), "blob 1/%d content", ids1[i]);
+    qw_experts_release(x, 1);
+    qw_experts_stats st = qw_experts_get_stats(x);
+    CHECK(st.misses == 3 && st.hits == 0, "repeats: misses %llu hits %llu (want 3, 0)", (unsigned long long) st.misses, (unsigned long long) st.hits);
+    const int ids2[3] = { 5, 5, 8 };
+    qw_experts_reset_stats(x);
+    qw_experts_request(x, 1, ids2, 3);
+    for (int i = 0; i < 3; i++) CHECK(blob_ok(qw_experts_get(x, 1, ids2[i]), 1, ids2[i]), "blob content");
+    qw_experts_release(x, 1);
+    st = qw_experts_get_stats(x);
+    CHECK(st.hits == 1 && st.misses == 1, "second request: hits %llu misses %llu (want 1, 1)", (unsigned long long) st.hits, (unsigned long long) st.misses);
+
+    // random workload, two layers in flight like the forward pass (request A, request B, use A, use
+    // B, release both), with prefetches: every blob read while pinned must be intact, and hits +
+    // misses must equal the distinct experts asked for
+    uint64_t distinct = 0;
+    qw_experts_reset_stats(x);
+    for (int it = 0; it < 3000; it++) {
+        int ids[2][12], n[2];
+        for (int l = 0; l < 2; l++) {
+            n[l] = 1 + (int) (rnd() % 12);
+            for (int i = 0; i < n[l]; i++) {
+                // skewed: low ids are hot
+                const uint32_t r = rnd() % 100;
+                ids[l][i] = r < 60 ? (int) (r % 6) : (int) (rnd() % XE);
+            }
+            for (int i = 0; i < n[l]; i++) {
+                int rep = 0;
+                for (int j = 0; j < i; j++) rep |= ids[l][j] == ids[l][i];
+                distinct += !rep;
+            }
+            qw_experts_request(x, l, ids[l], n[l]);
+        }
+        if (it % 7 == 0) { const int pf[3] = { (int) (rnd() % XE), (int) (rnd() % XE), (int) (rnd() % XE) }; qw_experts_prefetch(x, 0, pf, 3); }
+        for (int l = 0; l < 2; l++)
+            for (int i = 0; i < n[l]; i++) {
+                const uint8_t *p = rnd() % 2 ? qw_experts_get(x, l, ids[l][i]) : NULL;
+                if (!p) while (!(p = qw_experts_try(x, l, ids[l][i]))) {}
+                if (!blob_ok(p, l, ids[l][i])) { CHECK(0, "blob %d/%d corrupted while pinned (iteration %d)", l, ids[l][i], it); it = 1 << 30; break; }
+            }
+        qw_experts_release(x, 0);
+        qw_experts_release(x, 1);
+    }
+    st = qw_experts_get_stats(x);
+    CHECK(st.hits + st.misses == distinct, "hits+misses %llu, distinct requested %llu", (unsigned long long) (st.hits + st.misses), (unsigned long long) distinct);
+    printf("  3000 random two-layer rounds: hit rate %.1f%% with 8 slots, data intact: %s\n",
+           100.0 * st.hits / QW_MAX(1, st.hits + st.misses), OK());
+
+    // bypass ring (prefill streaming): misses load into the ring, never into the cache
+    CHECK(qw_experts_bypass_free(x) == 48, "bypass ring free %d (want 48)", qw_experts_bypass_free(x));
+    const int bp[3] = { 20, 21, 22 };
+    qw_experts_request_bypass(x, 1, bp, 3);
+    for (int i = 0; i < 3; i++) CHECK(blob_ok(qw_experts_get(x, 1, bp[i]), 1, bp[i]), "bypass blob content");
+    CHECK(qw_experts_bypass_free(x) <= 45, "pinned bypass slots must not count as free");
+    for (int i = 0; i < 3; i++) qw_experts_unpin(x, 1, bp[i]);
+    CHECK(qw_experts_bypass_free(x) == 48, "bypass ring after unpin: %d free", qw_experts_bypass_free(x));
+
+    // warm start: save the hot set, reload it in a new cache, and the same experts are hits at once
+    char hot[512];
+    snprintf(hot, sizeof hot, "%s/hot.bin", tmpdir);
+    const int saved = qw_experts_save_hot(x, hot);
+    CHECK(saved == 8, "saved %d experts (want 8 = the cache size)", saved);
+    qw_experts_close(x);
+    qw_experts *y = open_experts(8, 0);
+    const int warmed = qw_experts_warm(y, hot);
+    CHECK(warmed == saved, "warmed %d of %d", warmed, saved);
+    int warm_ids[XL][XE], nw[XL] = { 0 };
+    for (int l = 0; l < XL; l++) for (int i = 0; i < XE; i++) if (qw_experts_cached(y, l, i)) warm_ids[l][nw[l]++] = i;
+    CHECK(nw[0] + nw[1] == saved, "cached after warm-up: %d", nw[0] + nw[1]);
+    qw_experts_reset_stats(y);
+    for (int l = 0; l < XL; l++) {
+        qw_experts_request(y, l, warm_ids[l], nw[l]);
+        for (int i = 0; i < nw[l]; i++) CHECK(blob_ok(qw_experts_get(y, l, warm_ids[l][i]), l, warm_ids[l][i]), "warm blob content");
+        qw_experts_release(y, l);
+    }
+    st = qw_experts_get_stats(y);
+    CHECK(st.misses == 0 && (int) st.hits == saved, "after warm start: hits %llu misses %llu", (unsigned long long) st.hits, (unsigned long long) st.misses);
+    qw_experts_close(y);
+    printf("  bypass ring, warm-start save and reload: %s\n", OK());
+
+    // --io-limit sleeps: 12 blobs at 24 blobs/s take ~0.5 s of wall time and almost no CPU time
+    qw_experts *z = open_experts(16, 24.0 * XBLOB);
+    int ids[12];
+    for (int i = 0; i < 12; i++) ids[i] = i;
+    const double w0 = qw_time(), c0 = cpu_seconds();
+    qw_experts_request(z, 0, ids, 12);
+    for (int i = 0; i < 12; i++) CHECK(blob_ok(qw_experts_get(z, 0, i), 0, i), "throttled blob content");
+    qw_experts_release(z, 0);
+    const double wall = qw_time() - w0, cpu = cpu_seconds() - c0;
+    CHECK(wall > 0.4, "throttle too fast: %.3f s for 12 blobs at 24/s", wall);
+    CHECK(cpu < 0.25 * wall, "throttle burns CPU: %.3f s CPU over %.3f s wall", cpu, wall);
+    printf("  --io-limit: %.2f s wall, %.3f s CPU (sleeps, does not spin)\n", wall, cpu);
+    qw_experts_close(z);
+}
+
+// ---------------------------------------------------------------- n-gram row cache (direct mode)
+
+#define NG_DIM 8
+#define NG_ROWS 5000
+
+static void test_ngram(void) {
+    printf("n-gram row cache\n");
+    section_start = failures;
+    char path[512], manifest[256];
+    snprintf(path, sizeof path, "%s/ngram.bin", tmpdir);
+    // F32 rows of 8 floats (32 bytes): 128 rows per 4 KB page, row r holds r*8 + j
+    FILE *f = fopen(path, "wb");
+    for (int r = 0; r < NG_ROWS; r++) for (int j = 0; j < NG_DIM; j++) { float v = (float) (r * NG_DIM + j); fwrite(&v, 4, 1, f); }
+    const int pad = (int) ((4096 - (NG_ROWS * 32) % 4096) % 4096);
+    for (int i = 0; i < pad; i++) fputc(0, f);
+    fclose(f);
+    snprintf(manifest, sizeof manifest,
+             "{\"ngram\": {\"file\": \"ngram.bin\", \"type\": \"F32\", \"dim\": %d, \"rows\": %d, \"row_size\": 32, \"rows_per_page\": 128}}",
+             NG_DIM, NG_ROWS);
+    qw_model m;
+    memset(&m, 0, sizeof m);
+    snprintf(m.dir, sizeof m.dir, "%s", tmpdir);
+    m.manifest = json_parse(manifest, NULL, 0);
+    m.hp.ple_dim = NG_DIM;
+    m.hp.ple_heads = 16;
+    qw_ngram_params np = { 1, 0 };   // the smallest cache: 1024 rows
+    qw_ngram *g = qw_ngram_open(&m, np);
+    CHECK(qw_ngram_get_stats(g).pages == 1024, "cache rows %d", qw_ngram_get_stats(g).pages);
+
+    // one row at a time against a reference LRU of 1024 rows: the same hits, and the right values.
+    // Rows come from 3000, skewed, so the cache keeps evicting (hash-table deletes and re-inserts).
+    static int64_t last_use[NG_ROWS];
+    static uint8_t in_cache[NG_ROWS];
+    int ref_used = 0, ref_hits = 0, wrong = 0;
+    float out[16 * NG_DIM];
+    for (int it = 0; it < 20000; it++) {
+        const uint32_t r = rnd() % 100 < 70 ? rnd() % 800 : rnd() % 3000;
+        qw_ngram_fetch(g, &r, 1, out);
+        for (int j = 0; j < NG_DIM; j++) wrong += out[j] != (float) (r * NG_DIM + j);
+        if (in_cache[r]) ref_hits++;
+        else {
+            if (ref_used == 1024) {
+                int victim = -1;
+                for (int k = 0; k < NG_ROWS; k++) if (in_cache[k] && (victim < 0 || last_use[k] < last_use[victim])) victim = k;
+                in_cache[victim] = 0;
+            } else ref_used++;
+            in_cache[r] = 1;
+        }
+        last_use[r] = it;
+    }
+    qw_ngram_stats ns = qw_ngram_get_stats(g);
+    CHECK(!wrong, "%d wrong values", wrong);
+    CHECK((int) ns.hits == ref_hits, "hits %llu, reference LRU %d", (unsigned long long) ns.hits, ref_hits);
+    // batches of 16 rows with repeats and shared pages
+    for (int it = 0; it < 2000; it++) {
+        uint32_t rows[16];
+        for (int i = 0; i < 16; i++) rows[i] = i && rnd() % 4 == 0 ? rows[rnd() % (uint32_t) i] : rnd() % NG_ROWS;
+        qw_ngram_fetch(g, rows, 16, out);
+        for (int i = 0; i < 16; i++) for (int j = 0; j < NG_DIM; j++) wrong += out[i * NG_DIM + j] != (float) (rows[i] * NG_DIM + j);
+    }
+    CHECK(!wrong, "%d wrong values in batched fetches", wrong);
+    printf("  20000 single fetches match a reference LRU (%d hits), 2000 batches with repeats: %s\n", ref_hits, OK());
+    qw_ngram_close(g);
+    json_free(m.manifest);
+}
+
+// ---------------------------------------------------------------- Ctrl-C and line input
+
+static void test_read_line(void) {
+    printf("line input and Ctrl-C\n");
+    section_start = failures;
+    char path[512];
+    snprintf(path, sizeof path, "%s/lines.txt", tmpdir);
+    FILE *f = fopen(path, "wb");
+    fputs("short\n", f);
+    for (int i = 0; i < 100000; i++) fputc('a' + i % 26, f);   // one 100 KB line (the old limit was 16 KB)
+    fputs("\ncrlf line\r\n\nlast line without newline", f);
+    fclose(f);
+    f = fopen(path, "rb");
+    char *line = NULL;
+    size_t cap = 0;
+    CHECK(qw_read_line(f, &line, &cap) == 5 && !strcmp(line, "short"), "short line");
+    CHECK(qw_read_line(f, &line, &cap) == 100000 && line[99999] == 'a' + 99999 % 26, "100 KB line read as one");
+    CHECK(qw_read_line(f, &line, &cap) == 9 && !strcmp(line, "crlf line"), "CR LF line");
+    CHECK(qw_read_line(f, &line, &cap) == 0 && !line[0], "empty line");
+    CHECK(qw_read_line(f, &line, &cap) == 25 && !strcmp(line, "last line without newline"), "last line");
+    CHECK(qw_read_line(f, &line, &cap) == -1, "end of input");
+    fclose(f);
+    free(line);
+
+    double t = qw_time() + 0.05;
+    qw_sleep_until(t);
+    CHECK(qw_time() >= t, "qw_sleep_until woke early");
+}
+
+static void send_sigint(void *arg) {
+    (void) arg;
+    struct timespec ts = { 0, 200 * 1000000L };
+    nanosleep(&ts, NULL);
+    kill(getpid(), SIGINT);   // process-wide: must reach the main thread, not this one
+}
+
+// In a child: the first Ctrl-C (sent from a worker thread) interrupts a blocking read on the main
+// thread and only sets the flag; the second ends the process by SIGINT.
+static void test_interrupt(void) {
+    int status_pipe[2];
+    if (pipe(status_pipe)) { CHECK(0, "pipe"); return; }
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        alarm(5);   // a missed signal would leave the read blocked: SIGALRM ends the child instead
+        int in[2];
+        if (pipe(in)) _exit(3);
+        FILE *r = fdopen(in[0], "r");
+        qw_interrupt_install();
+        qw_thread *th = qw_thread_start(send_sigint, NULL);
+        char *line = NULL;
+        size_t cap = 0;
+        const long n = qw_read_line(r, &line, &cap);   // nothing is ever written: only Ctrl-C ends this
+        const char ok = n == -1 && qw_interrupted() ? 'A' : 'B';
+        if (write(status_pipe[1], &ok, 1) != 1) _exit(4);
+        qw_thread_join(th);
+        raise(SIGINT);   // second Ctrl-C: the default action ends the process
+        _exit(0);        // not reached
+    }
+    close(status_pipe[1]);
+    char got = 0;
+    if (read(status_pipe[0], &got, 1) != 1) got = '?';
+    close(status_pipe[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(got == 'A', "first Ctrl-C did not interrupt the read on the main thread (child said '%c')", got);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGINT, "second Ctrl-C did not end the process (status %#x)", st);
+    printf("  lines of any length, CR LF, end of input; Ctrl-C interrupts a read, twice ends the process: %s\n",
+           OK());
+}
+
+int main(void) {
+    snprintf(tmpdir, sizeof tmpdir, "%s/qwen4-units-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    if (!mkdtemp(tmpdir)) { perror("mkdtemp"); return 1; }
+    _Static_assert(QW_MTP_MAX + 1 < QW_STREAM_MIN_T, "an MTP verify pass stays below the prefill threshold");
+    test_sampler();
+    test_chat_format();
+    test_json();
+    test_experts();
+    test_ngram();
+    test_read_line();
+    test_interrupt();
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmpdir);
+    if (system(cmd)) {}
+    printf(failures ? "FAILED (%d)\n" : "all unit tests passed\n", failures);
+    return failures != 0;
+}

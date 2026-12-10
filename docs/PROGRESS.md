@@ -18,6 +18,34 @@ Newest first within each section. Dates are 2026.
 | v0.9 Linux release | released as v0.9-linux | static binary, install.sh (peak-space check, --keep-gguf), `qwen4 doctor` |
 | M8 prompt GEMM | on hold | owner's decision 9 Dec: real laptop numbers first |
 
+### Review fixes (10 Dec): done without the model, not yet committed
+Built and tested in WSL (Ubuntu 24.04, gcc 13): `make test` (with the new tests/test_units.c), `make asan`,
+`make tsan`, `tools/test_repack.py`. Each new test was checked by putting the old bug back: it fails.
+- install.sh: the GGUF comes from the pinned Hugging Face commit (3260a77d6f04), not `main`, so a
+  re-upload cannot break installs. The SSD check walks through LUKS/LVM/RAID; inside a VM a "rotational"
+  disk only warns (WSL and many cloud disks report rotational on SSDs), and doctor measures it.
+- Expert hit rate counts each expert once per request. An MTP verify asks for T x U ids and repeats
+  counted as hits: **every MTP hit rate in README and results.csv is overstated** (on a test workload
+  94.4% reported vs 92.7% real). SSD MB/token was always right.
+- `--io-limit` sleeps instead of spinning 4 I/O threads: **the 2 GB/s and 1 GB/s rows were measured with
+  the spinning throttle** and need measuring again, with the MTP-off and prefetch-off advice they support.
+- Budget: the bypass ring is TRANSIENT_SLOTS x the real blob size, used by both the size check and the
+  subtraction (was a guessed 60 x 2400 KB that could wrap `size_t`).
+- Sampler top-k: heap instead of a selection sort. Default --top-k 20: 2.5 -> 0.28 ms per token; --top-k 0:
+  124 -> 0.7 ms (WSL, 248,320 vocab). Same tokens as before (ties now go to the lower id).
+- `--mtp-max` at most 6, tied to QW_STREAM_MIN_T: a verify pass of 8 took the prefill path. Also fixed:
+  qw_dec_next can return K+2 tokens after a feed, so `--mtp-max 7` overflowed an 8-slot buffer in run/bench.
+- Chat: buffer sized with --system and checked; lines of any length (qw_read_line); a cut answer is closed
+  with <|im_end|> before the next turn. Ctrl-C stops an answer; at the prompt it exits and the warm-start
+  file is saved; a second Ctrl-C ends the process. Worker and I/O threads block SIGINT.
+- JSON: a trailing backslash or a short \u escape read past the end (ASan confirmed); nesting capped at 64.
+- repack.py finds tensors by name in either split (same output for the real file: same 788 backbone
+  tensors in the same order, checked on the real headers).
+
+Before these can be committed (CLAUDE.md): `make test` with the model, `make check-full` (the sampler, hit
+counting and throttle touch decoding) and 8G/16G bench rows; then re-measure the MTP hit rates and the
+slow-disk rows and correct the README table.
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off).
@@ -73,6 +101,16 @@ with like; docs/SPEC.md and tools/check_full.sh updated.
 Attention sub-steps (QK-norm, RoPE, dense selection at 512 context, softmax, V) were not the cause.
 
 ## Lessons
+
+### A new test must fail on the old code (10 Dec)
+Each unit test added for the review fixes was run once with the old bug put back (spinning throttle,
+repeats counted as hits, unterminated chat buffer, old JSON parser under ASan, old repack.py): all of
+them failed, so they test what they claim. Statistics need the same care as math: the hit rate was wrong
+for a whole milestone because nothing checked hits + misses against the experts actually asked for.
+
+### A disk's "rotational" flag is unreliable in virtual machines (10 Dec)
+WSL's virtual disk and many cloud block devices report rotational = 1 on SSD storage. The installer now
+refuses a "hard disk" only on bare metal; in a VM it warns and lets `qwen4 doctor` measure the speed.
 
 ### Benchmark only back to back on a shared box (9 Dec)
 llama.cpp's prompt speed read 57 tok/s at 18:00 and 83 tok/s at 21:20 with the same command.

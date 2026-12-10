@@ -48,12 +48,34 @@ static double rnd01(qw_sampler *s) {
     return (double) (s->rng >> 11) * (1.0 / 9007199254740992.0);
 }
 
-// partial sort: move the k largest of idx[0..n) to the front, descending
+// token a ranks above token b: higher logit, then lower id (a total order, so ties come out the same
+// way whatever the scan order)
+static inline int above(const float *v, int32_t a, int32_t b) { return v[a] > v[b] || (v[a] == v[b] && a < b); }
+
+// restore the min-heap h[0..k) (root = lowest ranked) below position i
+static void sift_down(int32_t *h, int k, int i, const float *v) {
+    for (;;) {
+        const int l = 2 * i + 1, r = l + 1;
+        int m = i;
+        if (l < k && above(v, h[m], h[l])) m = l;
+        if (r < k && above(v, h[m], h[r])) m = r;
+        if (m == i) return;
+        const int32_t t = h[i]; h[i] = h[m]; h[m] = t;
+        i = m;
+    }
+}
+
+// the k highest-ranked tokens of v[0..n) into idx[0..k), best first. One pass over the vocabulary with a
+// heap of k: O(n log k), where a selection sort makes k passes.
 static void top_k_sort(int32_t *idx, const float *v, int n, int k) {
-    for (int i = 0; i < k && i < n; i++) {
-        int best = i;
-        for (int j = i + 1; j < n; j++) if (v[idx[j]] > v[idx[best]]) best = j;
-        int32_t t = idx[i]; idx[i] = idx[best]; idx[best] = t;
+    for (int i = 0; i < k; i++) idx[i] = i;
+    for (int i = k / 2 - 1; i >= 0; i--) sift_down(idx, k, i, v);
+    for (int t = k; t < n; t++)
+        if (above(v, t, idx[0])) { idx[0] = t; sift_down(idx, k, 0, v); }
+    // heap sort: the lowest-ranked goes to the end each time, so the best ends up first
+    for (int end = k - 1; end > 0; end--) {
+        const int32_t t = idx[0]; idx[0] = idx[end]; idx[end] = t;
+        sift_down(idx, end, 0, v);
     }
 }
 
@@ -75,7 +97,6 @@ int32_t qw_sampler_sample(qw_sampler *s, float *logits) {
     // candidates: top_k (or all, capped at 1000 for speed: tokens beyond carry negligible mass)
     int k = s->p.top_k > 0 ? s->p.top_k : 1000;
     if (k > n) k = n;
-    for (int i = 0; i < n; i++) s->idx[i] = i;
     top_k_sort(s->idx, logits, n, k);
     const float mx = logits[s->idx[0]];
     double sum = 0;

@@ -26,6 +26,7 @@ FORMAT_VERSION = 1
 PAGE = 4096
 ALIGN = 64
 CHUNK = 64 << 20
+NGRAM = "per_layer_token_embd.weight"
 
 
 def pad_to(f, align):
@@ -107,16 +108,19 @@ def main():
     }
 
     t0 = time.time()
-    by_name = {t["name"]: t for t in g1.tensors}
+    # every tensor with the split that holds it: tensors are found by name, so any split layout works
+    tensors = [(t, p) for g, p in ((g1, p1), (g2, p2)) for t in g.tensors]
+    by_name = {t["name"]: (t, p) for t, p in tensors}
+    srcs = {p1: open(p1, "rb"), p2: open(p2, "rb")}
 
-    # backbone
-    with open(p1, "rb") as src, open(os.path.join(out, "backbone.bin"), "wb") as dst:
-        for t in g1.tensors:
-            if "_exps." in t["name"]:
+    # backbone: everything but the routed experts and the n-gram table, in file order
+    with open(os.path.join(out, "backbone.bin"), "wb") as dst:
+        for t, p in tensors:
+            if "_exps." in t["name"] or t["name"] == NGRAM:
                 continue
             off = pad_to(dst, ALIGN)
             h = hashlib.sha256() if do_hash else None
-            copy_range(src, dst, t["offset"], t["size"], h)
+            copy_range(srcs[p], dst, t["offset"], t["size"], h)
             e = {"name": t["name"], "type": type_name(t["type"]), "shape": t["shape"],
                  "file": "backbone.bin", "offset": off, "size": t["size"]}
             if h:
@@ -128,30 +132,26 @@ def main():
     # experts
     n_layers = hp["block_count"]
     n_exp = hp["expert_count"]
-    with open(p1, "rb") as src, open(os.path.join(out, "experts.bin"), "wb") as dst:
+    with open(os.path.join(out, "experts.bin"), "wb") as dst:
         for il in range(n_layers):
             parts = []
             for kind in ("gate", "up", "down"):
-                t = by_name[f"blk.{il}.ffn_{kind}_exps.weight"]
+                t, p = by_name[f"blk.{il}.ffn_{kind}_exps.weight"]
                 assert t["shape"][2] == n_exp
-                parts.append((kind, t, t["size"] // n_exp))
+                parts.append((kind, t, t["size"] // n_exp, srcs[p]))
             blob = sum(p[2] for p in parts)
             blob_padded = (blob + PAGE - 1) // PAGE * PAGE
             base = pad_to(dst, PAGE)
             layer = {"layer": il, "offset": base, "blob_size": blob_padded}
             inner = 0
-            for kind, t, esz in parts:
+            for kind, t, esz, _ in parts:
                 layer[kind] = {"type": type_name(t["type"]), "shape": t["shape"][:2], "offset": inner,
                                "size": esz, "tensor_size": t["size"]}
                 inner += esz
-            hs = {kind: hashlib.sha256() for kind, _, _ in parts} if do_hash else None
-            # read each expert tensor once, in chunks of experts, and interleave
-            src_data = {}
-            for kind, t, esz in parts:
-                src.seek(t["offset"])
-                src_data[kind] = (t, esz)
+            hs = {kind: hashlib.sha256() for kind, _, _, _ in parts} if do_hash else None
+            # interleave: expert e's gate | up | down, each read from the split that holds its tensor
             for e in range(n_exp):
-                for kind, t, esz in parts:
+                for kind, t, esz, src in parts:
                     src.seek(t["offset"] + e * esz)
                     b = src.read(esz)
                     dst.write(b)
@@ -167,11 +167,12 @@ def main():
     print(f"experts.bin done in {time.time() - t0:.0f}s", flush=True)
 
     # n-gram table
-    (tn,) = [t for t in g2.tensors if t["name"] == "per_layer_token_embd.weight"]
+    tn, pn = by_name[NGRAM]
     dim, rows = tn["shape"]
     row_size = tn["size"] // rows
     per_page = PAGE // row_size
-    with open(p2, "rb") as src, open(os.path.join(out, "ngram.bin"), "wb") as dst:
+    src = srcs[pn]
+    with open(os.path.join(out, "ngram.bin"), "wb") as dst:
         h = hashlib.sha256() if do_hash else None
         src.seek(tn["offset"])
         page_pad = b"\0" * (PAGE - per_page * row_size)
@@ -192,6 +193,8 @@ def main():
     if h:
         manifest["ngram"]["sha256"] = h.hexdigest()
     print(f"ngram.bin done in {time.time() - t0:.0f}s", flush=True)
+    for f in srcs.values():
+        f.close()
 
     write_tokenizer(g1, os.path.join(out, "tokenizer.bin"))
     with open(os.path.join(out, "chat_template.jinja"), "w") as f:

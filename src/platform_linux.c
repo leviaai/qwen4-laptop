@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -78,6 +79,66 @@ double qw_time(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
+
+void qw_sleep_until(double t) {
+    if (t <= qw_time()) return;
+    struct timespec ts;
+    ts.tv_sec = (time_t) t;
+    ts.tv_nsec = (long) ((t - (double) ts.tv_sec) * 1e9);
+    if (ts.tv_nsec > 999999999L) ts.tv_nsec = 999999999L;
+    // same clock as qw_time; returns the error number itself, EINTR when a signal arrives
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+}
+
+// ---------------------------------------------------------------- Ctrl-C
+
+static volatile sig_atomic_t g_interrupted;
+
+static void on_sigint(int sig) {
+    if (g_interrupted) { signal(sig, SIG_DFL); raise(sig); return; }   // second Ctrl-C: the default action
+    g_interrupted = 1;
+}
+
+void qw_interrupt_install(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;   // no SA_RESTART: a read of the terminal fails with EINTR instead of waiting on
+    sigaction(SIGINT, &sa, NULL);
+}
+
+int  qw_interrupted(void) { return g_interrupted != 0; }
+void qw_interrupt_clear(void) { g_interrupted = 0; }
+
+long qw_read_line(FILE *f, char **buf, size_t *cap) {
+    size_t n = 0;
+    for (;;) {
+        if (*cap - n < 2) {
+            *cap = *cap ? *cap * 2 : 4096;
+            *buf = realloc(*buf, *cap);
+            if (!*buf) QW_DIE("out of memory reading input");
+        }
+        const size_t room = QW_MIN(*cap - n, (size_t) 1 << 30);
+        if (!fgets(*buf + n, (int) room, f)) {
+            if (!n || g_interrupted) return -1;   // end of input, or Ctrl-C (read failed with EINTR)
+            break;                                 // a last line without a line break
+        }
+        n += strlen(*buf + n);   // a NUL byte in the input ends the text there
+        if (n && (*buf)[n - 1] == '\n') { (*buf)[--n] = 0; break; }
+    }
+    if (n && (*buf)[n - 1] == '\r') (*buf)[--n] = 0;
+    return (long) n;
+}
+
+// new threads inherit the signal mask: create them with SIGINT blocked so it reaches the main thread
+static void block_sigint(sigset_t *old) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &s, old);
+}
+static void restore_sigmask(const sigset_t *old) { pthread_sigmask(SIG_SETMASK, old, NULL); }
 
 // ---------------------------------------------------------------- files
 
@@ -210,7 +271,11 @@ qw_thread *qw_thread_start(void (*fn)(void *), void *arg) {
     qw_thread *t = malloc(sizeof *t);
     thread_start *s = malloc(sizeof *s);
     s->fn = fn; s->arg = arg;
-    if (pthread_create(&t->t, NULL, thread_tramp, s)) QW_DIE("pthread_create failed");
+    sigset_t old;
+    block_sigint(&old);
+    const int rc = pthread_create(&t->t, NULL, thread_tramp, s);
+    restore_sigmask(&old);
+    if (rc) QW_DIE("pthread_create failed");
     return t;
 }
 void qw_thread_join(qw_thread *t) { pthread_join(t->t, NULL); free(t); }
@@ -272,7 +337,10 @@ void qw_pool_init(int n) {
     pthread_mutex_init(&P.mu, NULL);
     pthread_cond_init(&P.cv, NULL);
     P.threads = calloc((size_t) n, sizeof(pthread_t));
+    sigset_t old;
+    block_sigint(&old);
     for (int i = 1; i < n; i++) pthread_create(&P.threads[i], NULL, pool_main, (void *) (intptr_t) i);
+    restore_sigmask(&old);
 }
 
 int qw_pool_size(void) { return P.n ? P.n : 1; }

@@ -20,7 +20,7 @@ int32_t qw_token_id(const qw_tokenizer *t, const char *text);   // exact lookup,
 int qw_token_is_special(const qw_tokenizer *t, int32_t tok);
 
 // Chat template (Qwen4, one user turn, no tools). effort: "off", "low", "high", "xhigh".
-// Writes the templated prompt into buf; returns its length or -1 if buf is too small.
+// Writes the templated prompt into buf; returns its length, or -1 if buf is too small (buf is then "").
 int qw_chat_format(const char *system, const char *const *roles, const char *const *msgs, int n_msgs,
                    const char *effort, char *buf, size_t buflen);
 

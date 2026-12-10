@@ -1,0 +1,30 @@
+# Build and the tests that need no model, on every push and pull request.
+# The 35 GB model does not fit a hosted runner, so the golden-layer tests skip themselves here;
+# make check-full still runs on a machine with the model before speed work is merged.
+# Windows joins this workflow with the Windows port (milestone M9).
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the Makefile builds the version string from git tags
+      - name: Build
+        run: make -j"$(nproc)" qwen4
+      - name: Kernel and unit tests
+        run: make test
+      - name: AddressSanitizer + UBSan
+        run: make asan
+      - name: ThreadSanitizer
+        run: make tsan
+      - name: Repack on tiny GGUF files
+        run: python3 tools/test_repack.py
+      - name: Installer syntax
+        run: bash -n install.sh
+      - name: Static release binary
+        run: make release && ./dist/qwen4-linux-x64 --version

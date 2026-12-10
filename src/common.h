@@ -64,7 +64,7 @@ static inline qw_bf16 qw_f32_to_bf16(float s) {
     return (qw_bf16) ((u.u + (0x7fff + ((u.u >> 16) & 1))) >> 16);
 }
 
-void *qw_alloc(size_t n);           // 64-byte aligned, zeroed, dies on failure; counted against the RAM budget
+void *qw_alloc(size_t n);           // 4 KB aligned (O_DIRECT-ready), zeroed, dies on failure; counted against the RAM budget
 void  qw_free(void *p);
 size_t qw_allocated_bytes(void);
 double qw_time(void);               // seconds, monotonic

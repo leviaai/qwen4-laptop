@@ -1,6 +1,8 @@
-# qwen4-laptop engine (Linux). Windows builds use CMakeLists.txt.
+# qwen4-laptop engine (Linux). There is no Windows build yet: it comes with milestone M9 (see docs/SPEC.md).
 CC      ?= gcc
-BASE    := -std=c11 -O2 -g -Wall -Wextra -Winit-self -Wuninitialized -Wno-unused-parameter -D_GNU_SOURCE -fno-fast-math
+# EXTRA: added to every compile and link (make asan / make tsan set it, with their own build folder)
+EXTRA   ?=
+BASE    := -std=c11 -O2 -g -Wall -Wextra -Winit-self -Wuninitialized -Wno-unused-parameter -D_GNU_SOURCE -fno-fast-math $(EXTRA)
 PLAIN   := $(BASE) -march=x86-64 -mtune=generic
 # code that only runs after the CPU check may use AVX2; never AVX-512
 V3      := $(BASE) -march=x86-64-v3 -mno-avx512f
@@ -41,17 +43,33 @@ $(V3_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
 	$(CC) $(V3) -c $< -o $@
 
 qwen4: $(PLAIN_OBJ) $(V3_OBJ)
-	$(CC) -o $@ $^ $(LDLIBS)
+	$(CC) $(EXTRA) -o $@ $^ $(LDLIBS)
 
 $(B)/test_kernels: tests/test_kernels.c $(LIB_OBJ)
+	$(CC) $(V3) -o $@ $^ $(LDLIBS)
+
+$(B)/test_units: tests/test_units.c $(LIB_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)
 
 $(B)/test_loader: tests/test_loader.c $(LIB_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)
 
-test: $(B)/test_kernels qwen4
+# kernel tests, unit tests (no model needed), then the golden layers (skipped without the model)
+test: $(B)/test_kernels $(B)/test_units qwen4
 	$(B)/test_kernels
+	$(B)/test_units
 	tests/golden_small.sh
+
+# the model-free tests under sanitizers, each in its own build folder
+asan:
+	$(MAKE) B=build/asan EXTRA="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" \
+	        build/asan/test_kernels build/asan/test_units
+	ASAN_OPTIONS=detect_leaks=0 build/asan/test_kernels
+	ASAN_OPTIONS=detect_leaks=0 build/asan/test_units
+# setarch -R: gcc's TSan runtime crashes at startup under the high address randomization of newer kernels
+tsan:
+	$(MAKE) B=build/tsan EXTRA="-fsanitize=thread" build/tsan/test_units
+	TSAN_OPTIONS=halt_on_error=1 setarch $$(uname -m) -R build/tsan/test_units
 
 # full-model checks against the llama.cpp dumps in ~/ref (dev box only)
 check-full: qwen4 $(B)/refdump
@@ -75,7 +93,7 @@ PACKED ?= $(HOME)/packed
 clean:
 	rm -rf $(B) qwen4
 
-.PHONY: all test check-full check-quick check-loader release clean
+.PHONY: all test asan tsan check-full check-quick check-loader release clean
 
 $(B)/test_blocks: tests/test_blocks.c $(LIB_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)

@@ -1058,7 +1058,7 @@ static void moe(qw_ctx *c, int il, int T, const float *x, float *o) {
 
     double t0 = qw_time();
     // decode: ask for all experts of all tokens at once (one I/O per missing blob); prefill streams below
-    const int stream = T >= 8 && qw_experts_direct(c->m->experts);
+    const int stream = T >= QW_STREAM_MIN_T && qw_experts_direct(c->m->experts);
     if (!stream) qw_experts_request(c->m->experts, il, c->moe_ids, T * U);
     if (c->prefetch && !stream && il + 1 < h->n_layer) prefetch_next(c, il + 1, T, x);
 

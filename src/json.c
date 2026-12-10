@@ -4,7 +4,9 @@
 #include <string.h>
 #include "json.h"
 
-typedef struct { const char *p; char *err; int errlen; } P;
+#define JSON_MAX_DEPTH 64   // the manifest nests 4 deep; deeper input is refused instead of exhausting the stack
+
+typedef struct { const char *p; char *err; int errlen; int depth; } P;
 
 static void fail(P *p, const char *msg) {
     if (p->err && !p->err[0]) snprintf(p->err, p->errlen, "%s near '%.20s'", msg, p->p);
@@ -14,6 +16,17 @@ static void ws(P *p) { while (*p->p && isspace((unsigned char) *p->p)) p->p++; }
 
 static json *node(json_kind k) { json *j = calloc(1, sizeof *j); j->kind = k; return j; }
 
+// 4 hex digits at s into *v; 0 if any is missing (never reads past a NUL)
+static int hex4(const char *s, unsigned *v) {
+    *v = 0;
+    for (int i = 0; i < 4; i++) {
+        const int c = (unsigned char) s[i];
+        if (!isxdigit(c)) return 0;
+        *v = *v * 16 + (unsigned) (isdigit(c) ? c - '0' : tolower(c) - 'a' + 10);
+    }
+    return 1;
+}
+
 static char *parse_string(P *p) {
     if (*p->p != '"') { fail(p, "expected string"); return NULL; }
     p->p++;
@@ -22,16 +35,18 @@ static char *parse_string(P *p) {
     while (*p->p && *p->p != '"') {
         unsigned c = (unsigned char) *p->p++;
         if (c == '\\') {
+            if (!*p->p) break;   // a backslash at the very end: unterminated
             char e = *p->p++;
             switch (e) {
                 case 'n': c = '\n'; break; case 't': c = '\t'; break; case 'r': c = '\r'; break;
                 case 'b': c = '\b'; break; case 'f': c = '\f'; break;
                 case 'u': {
-                    unsigned v = 0;
-                    for (int i = 0; i < 4; i++) { v = v * 16 + (unsigned) (isdigit((unsigned char) *p->p) ? *p->p - '0' : (tolower(*p->p) - 'a' + 10)); p->p++; }
-                    if (v >= 0xD800 && v < 0xDC00 && p->p[0] == '\\' && p->p[1] == 'u') {
-                        unsigned lo = 0; p->p += 2;
-                        for (int i = 0; i < 4; i++) { lo = lo * 16 + (unsigned) (isdigit((unsigned char) *p->p) ? *p->p - '0' : (tolower(*p->p) - 'a' + 10)); p->p++; }
+                    unsigned v, lo;
+                    if (!hex4(p->p, &v)) { fail(p, "bad \\u escape"); free(s); return NULL; }
+                    p->p += 4;
+                    // a surrogate pair; a lone surrogate is kept as is
+                    if (v >= 0xD800 && v < 0xDC00 && p->p[0] == '\\' && p->p[1] == 'u' && hex4(p->p + 2, &lo) && lo >= 0xDC00 && lo < 0xE000) {
+                        p->p += 6;
                         v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
                     }
                     char buf[4]; int k = 0;
@@ -56,36 +71,44 @@ static char *parse_string(P *p) {
 
 static json *parse_value(P *p);
 
+// an object or array; p->p is at its opening bracket
+static json *parse_container(P *p, int obj) {
+    json *j = node(obj ? JSON_OBJ : JSON_ARR), **tail = &j->child;
+    p->p++;
+    ws(p);
+    if (*p->p == (obj ? '}' : ']')) { p->p++; return j; }
+    for (;;) {
+        char *key = NULL;
+        if (obj) {
+            ws(p);
+            key = parse_string(p);
+            if (!key) { json_free(j); return NULL; }
+            ws(p);
+            if (*p->p != ':') { fail(p, "expected ':'"); free(key); json_free(j); return NULL; }
+            p->p++;
+        }
+        json *v = parse_value(p);
+        if (!v) { free(key); json_free(j); return NULL; }
+        v->key = key;
+        *tail = v; tail = &v->next;
+        ws(p);
+        if (*p->p == ',') { p->p++; continue; }
+        if (*p->p == (obj ? '}' : ']')) { p->p++; return j; }
+        fail(p, "expected ',' or closing bracket");
+        json_free(j);
+        return NULL;
+    }
+}
+
 static json *parse_value(P *p) {
     ws(p);
     char c = *p->p;
     if (c == '{' || c == '[') {
-        const int obj = c == '{';
-        json *j = node(obj ? JSON_OBJ : JSON_ARR), **tail = &j->child;
-        p->p++;
-        ws(p);
-        if (*p->p == (obj ? '}' : ']')) { p->p++; return j; }
-        for (;;) {
-            char *key = NULL;
-            if (obj) {
-                ws(p);
-                key = parse_string(p);
-                if (!key) { json_free(j); return NULL; }
-                ws(p);
-                if (*p->p != ':') { fail(p, "expected ':'"); free(key); json_free(j); return NULL; }
-                p->p++;
-            }
-            json *v = parse_value(p);
-            if (!v) { free(key); json_free(j); return NULL; }
-            v->key = key;
-            *tail = v; tail = &v->next;
-            ws(p);
-            if (*p->p == ',') { p->p++; continue; }
-            if (*p->p == (obj ? '}' : ']')) { p->p++; return j; }
-            fail(p, "expected ',' or closing bracket");
-            json_free(j);
-            return NULL;
-        }
+        if (p->depth >= JSON_MAX_DEPTH) { fail(p, "nested too deeply"); return NULL; }
+        p->depth++;
+        json *j = parse_container(p, c == '{');
+        p->depth--;
+        return j;
     }
     if (c == '"') { char *s = parse_string(p); if (!s) return NULL; json *j = node(JSON_STR); j->str = s; return j; }
     if (!strncmp(p->p, "true", 4)) { p->p += 4; json *j = node(JSON_BOOL); j->num = 1; j->inum = 1; return j; }
@@ -108,7 +131,7 @@ static json *parse_value(P *p) {
 }
 
 json *json_parse(const char *text, char *err, int errlen) {
-    P p = { text, err, errlen };
+    P p = { text, err, errlen, 0 };
     if (err && errlen) err[0] = 0;
     json *j = parse_value(&p);
     return j;

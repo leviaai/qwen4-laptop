@@ -85,7 +85,9 @@ static void io_main(void *arg) {
         }
         qw_mutex_unlock(x->mu);
 
-        if (wait_until > 0) while (qw_time() < wait_until) { /* throttle */ }
+        // throttle by sleeping: spinning here would take CPU from the compute threads and skew the
+        // simulated slow-disk numbers
+        if (wait_until > 0) qw_sleep_until(wait_until);
         if (qw_file_read(x->f, slot_mem(x, j.slot), j.size, j.off)) QW_DIE("expert read failed at offset %lld", (long long) j.off);
 
         qw_mutex_lock(x->mu);
@@ -95,6 +97,15 @@ static void io_main(void *arg) {
         qw_mutex_unlock(x->mu);
     }
 }
+
+static size_t blob_max_of(const qw_model *m) {
+    size_t b = 0;
+    for (int il = 0; il < m->hp.n_layer_all; il++) b = QW_MAX(b, m->layers[il].ex_blob);
+    return b;
+}
+
+// the bypass ring plus the alignment slack of the slot memory: what direct mode needs besides cache_bytes
+size_t qw_experts_ring_bytes(const qw_model *m) { return (size_t) TRANSIENT_SLOTS * blob_max_of(m) + 4096; }
 
 qw_experts *qw_experts_open(qw_model *m, qw_experts_params p) {
     qw_experts *x = calloc(1, sizeof *x);
@@ -111,9 +122,10 @@ qw_experts *qw_experts_open(qw_model *m, qw_experts_params p) {
     }
     x->f = qw_file_open(path, 1);
     if (!x->f) QW_DIE("cannot open %s", path);
-    for (int il = 0; il < x->n_layers; il++) x->blob_max = QW_MAX(x->blob_max, m->layers[il].ex_blob);
-    x->n_cached = (int) (p.cache_bytes / x->blob_max);
-    if (x->n_cached < 0) x->n_cached = 0;
+    x->blob_max = blob_max_of(m);
+    const size_t n_cached = p.cache_bytes / x->blob_max;
+    if (n_cached > (size_t) (1 << 30)) QW_DIE("expert cache size out of range (%zu bytes)", p.cache_bytes);
+    x->n_cached = (int) n_cached;
     x->n_slots = x->n_cached + TRANSIENT_SLOTS;
     // slot memory must be 4 KB aligned for O_DIRECT
     uint8_t *raw = qw_alloc((size_t) x->n_slots * x->blob_max + 4096);
@@ -222,15 +234,21 @@ void qw_experts_request(qw_experts *x, int layer, const int *ids, int n) {
         const int key = key_of(x, layer, ids[i]);
         x->count[key] += 1.0f;
         int s = x->where[key];
-        if (s >= 0) {
-            x->st.hits++;
-            if (x->slots[s].prefetched) { x->slots[s].prefetched = 0; x->st.prefetch_used++; }
-            bump(x, s);
-        } else {
+        // an MTP verify asks for T tokens x U experts at once, and tokens often share experts: hits and
+        // misses count each expert once per request, decided by its first use (a repeat finds the slot
+        // its first use assigned, so s >= 0 then)
+        int repeat = 0;
+        for (int j = 0; j < i && !repeat; j++) repeat = ids[j] == ids[i];
+        if (s < 0) {
             x->st.misses++;
             start_load(x, layer, ids[i], 1);
             s = x->where[key];
+        } else if (!repeat) {
+            x->st.hits++;
+            if (x->slots[s].prefetched) { x->slots[s].prefetched = 0; x->st.prefetch_used++; }
+            bump(x, s);
         }
+        // pinned once per use: release unpins once per entry of the pinned list
         x->slots[s].pins++;
         x->pinned[layer][x->n_pinned[layer]++] = key;
     }

@@ -24,6 +24,8 @@ typedef struct {
 } qw_experts_stats;
 
 qw_experts *qw_experts_open(qw_model *m, qw_experts_params p);
+// RAM direct mode takes on top of cache_bytes (the bypass ring and alignment), for the model's blob size
+size_t qw_experts_ring_bytes(const qw_model *m);
 void qw_experts_close(qw_experts *x);
 
 // Start loading the given experts of a layer (those not cached). Non-blocking.

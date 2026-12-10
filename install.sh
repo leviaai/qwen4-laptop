@@ -31,6 +31,9 @@ QWEN4_HOME=${QWEN4_HOME:-$HOME/.qwen4}
 VERSION=${QWEN4_VERSION:-v0.9-linux}
 REPO=${QWEN4_REPO:-leviaai/qwen4-laptop}
 GGUF_REPO=unsloth/Qwen4-35B-A3B-GGUF
+# the Hugging Face commit the checksums below belong to: downloading from this commit instead of main
+# keeps installs working when Unsloth re-uploads the files
+GGUF_REV=3260a77d6f04ad2a5b227b1915b6a1d148140fad
 GGUF_DIR=UD-Q4_K_M
 GGUF1=Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 GGUF2=Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
@@ -70,12 +73,19 @@ if [ "$have_model" = 0 ] && [ "$free_gb" -lt "$need_gb" ]; then
   die "need ~${need_gb} GB free for the model. Set QWEN4_HOME to a bigger drive."
 fi
 
+# the physical disks under QWEN4_HOME: lsblk -s walks down through LUKS, LVM and RAID (dm-*, md*)
 dev=$(df -P "$QWEN4_HOME" | awk 'NR==2 {print $1}')
-blk=$(lsblk -no PKNAME "$dev" 2>/dev/null | head -1 || true)
-[ -n "$blk" ] || blk=$(basename "$dev")
-if [ -r "/sys/block/$blk/queue/rotational" ] && [ "$(cat "/sys/block/$blk/queue/rotational")" = 1 ]; then
-  die "$QWEN4_HOME is on a hard disk. qwen4 streams the model from storage and needs an SSD"
-fi
+rota=$(lsblk -snro TYPE,ROTA "$dev" 2>/dev/null | awk '$1 == "disk" {print $2}' | sort -u | tr '\n' ' ' || true)
+case "$rota" in
+  "1 ")
+    # virtual disks (WSL, many cloud VMs) report "rotational" even on an SSD: there, doctor decides
+    if grep -qw hypervisor <<<"$flags"; then
+      warn "$dev reports a spinning disk, as virtual machines often do for SSDs too; qwen4 doctor measures its real speed at the end"
+    else
+      die "$QWEN4_HOME is on a hard disk. qwen4 streams the model from storage and needs an SSD"
+    fi ;;
+  "") warn "could not tell whether $dev is an SSD; qwen4 doctor measures its speed at the end" ;;
+esac
 
 # ------------------------------------------------------------------ 2. engine binary and repack tools
 BIN="$QWEN4_HOME/bin/qwen4"
@@ -147,13 +157,13 @@ else
     name=${f%%:*}; sha=${f##*:}
     if [ ! -f "$GG/$name" ]; then
       curl -fL -C - --retry 10 --retry-delay 5 -o "$GG/$name.part" \
-        "https://huggingface.co/$GGUF_REPO/resolve/main/$GGUF_DIR/$name"
+        "https://huggingface.co/$GGUF_REPO/resolve/$GGUF_REV/$GGUF_DIR/$name"
       mv "$GG/$name.part" "$GG/$name"
     fi
     echo "  checking $name"
     echo "$sha  $GG/$name" | sha256sum -c --quiet - || { rm -f "$GG/$name"; die "$name is corrupt and was deleted; run the installer again"; }
   done
-  say "Repacking for qwen4 (a few minutes)"
+  say "Repacking for qwen4 (15 minutes or more on a laptop SSD: ~35 GB is read, written and hashed)"
   rm -rf "$MODEL.tmp"
   python3 "$SRC/repack.py" "$GG/$GGUF1" "$GG/$GGUF2" "$MODEL.tmp" || die "repack failed; the GGUF is kept in $GG"
   rm -rf "$MODEL" && mv "$MODEL.tmp" "$MODEL"

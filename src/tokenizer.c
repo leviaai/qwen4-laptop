@@ -391,7 +391,8 @@ int qw_chat_format(const char *system, const char *const *roles, const char *con
     // Qwen4 template: the system turn always states the reasoning effort; a user-supplied
     // system message is rendered as its own system turn after it.
     size_t k = 0;
-#define PUT(s) do { const char *_s = (s); size_t _l = strlen(_s); if (k + _l + 1 > buflen) return -1; memcpy(buf + k, _s, _l); k += _l; } while (0)
+    // too small: return -1 with buf an empty string, so a caller that misses the error reads nothing stale
+#define PUT(s) do { const char *_s = (s); size_t _l = strlen(_s); if (k + _l + 1 > buflen) { if (buflen) buf[0] = 0; return -1; } memcpy(buf + k, _s, _l); k += _l; } while (0)
     PUT("<|im_start|>system\nReasoning effort is set to ");
     PUT(effort ? effort : "high");
     PUT(".<|im_end|>\n");

@@ -60,7 +60,7 @@ static void usage(void) {
         "  --io-limit RATE   cap SSD read speed (e.g. 500M) to simulate slower disks\n"
         "  --no-mtp          turn off MTP speculative decoding (on by default: same output, fewer passes;\n"
         "                    turn it off on slow disks, about 1 GB/s or less)\n"
-        "  --mtp-max K       draft up to K tokens per pass (default 3, max 7)   --mtp-conf P  draft only while p(top-1) >= P (0.65)\n"
+        "  --mtp-max K       draft up to K tokens per pass (default 3, max 6)   --mtp-conf P  draft only while p(top-1) >= P (0.65)\n"
         "  --no-warm         do not preload the experts that were hot in the last run (cold benchmarks)\n"
         "  --prefetch        read the next layer's predicted experts early (off by default: slower on the SSDs measured so far)\n"
         "  --ctx N           context length (default 8192, max 32768)\n");
@@ -242,7 +242,7 @@ static void engine_open(engine *e, const opts *o) {
     e->tok = qw_tokenizer_load(path);
     if (!e->tok) QW_DIE("cannot load %s", path);
 
-    if (o->mtp_max > 7) QW_DIE("--mtp-max is at most 7");
+    if (o->mtp_max > QW_MTP_MAX) QW_DIE("--mtp-max is at most %d", QW_MTP_MAX);
     qw_ctx_params cp = { o->ctx, o->batch, nth, o->mtp_max > 0 };
     e->ctx = qw_ctx_new(&e->m, cp);
     // logits rows: every batch row for kld and dumps; otherwise the last token or an MTP verify (<= 8)
@@ -257,12 +257,16 @@ static void engine_open(engine *e, const opts *o) {
         const size_t used = qw_allocated_bytes() + e->m.backbone_size;
         const size_t ngram_cache = 16u << 20;   // ~230k cached 72-byte rows
         const size_t margin = 256u << 20;
-        if (used + ngram_cache + margin + (64u << 20) > budget)
-            QW_DIE("--ram-budget %.1f GB is too small: the backbone and buffers alone need %.1f GB", budget / 1e9, (used + ngram_cache + margin) / 1e9);
+        const size_t ring = qw_experts_ring_bytes(&e->m);   // the expert bypass ring, for this model's blob size
+        const size_t min_cache = 64u << 20;                 // a few dozen cached experts at the least
+        // everything but the expert cache; the check and the subtraction use the same sum
+        const size_t fixed = used + ngram_cache + margin + ring;
+        if (fixed + min_cache > budget)
+            QW_DIE("--ram-budget %.1f GB is too small: the backbone and buffers alone need %.1f GB", budget / 1e9, (fixed + min_cache) / 1e9);
         np.direct = 1;
         np.cache_bytes = ngram_cache;
         xp.direct = 1;
-        xp.cache_bytes = budget - used - ngram_cache - margin - 60u * 2400u * 1024u;   // minus transient slots
+        xp.cache_bytes = budget - fixed;
         xp.io_threads = 4;
         // the backbone mapping counts against the budget
         qw_set_ram_budget(budget - e->m.backbone_size);
@@ -465,9 +469,11 @@ static int cmd_run(const opts *o) {
     t0 = qw_time();
     double ttft = 0;
     int stopped = 0;
-    while (ng < o->n_gen && !stopped) {
-        int32_t buf[8];
-        const int k = qw_dec_next(e.dec, smp, buf, o->n_gen - ng, stop_cb, &e);
+    // Ctrl-C stops the answer; the footer and the warm-start file still get written
+    qw_interrupt_install();
+    while (ng < o->n_gen && !stopped && !qw_interrupted()) {
+        int32_t buf[QW_DEC_MAX_OUT];
+        const int k = qw_dec_next(e.dec, smp, buf, QW_MIN(o->n_gen - ng, QW_DEC_MAX_OUT), stop_cb, &e);
         if (k < 0) QW_DIE("forward failed");
         if (!ng) ttft = t_prompt + qw_time() - t0;
         for (int i = 0; i < k; i++) {
@@ -477,6 +483,7 @@ static int cmd_run(const opts *o) {
         }
     }
     double t_gen = qw_time() - t0;
+    if (qw_interrupted()) fprintf(stderr, "\n[stopped]");
     if (!o->no_stream) printf("\n");
     fflush(stdout);
     footer(&e, ng, t_gen, ttft);
@@ -521,27 +528,35 @@ static int cmd_chat(const opts *o) {
     engine e;
     engine_open(&e, o);
     qw_sampler *smp = qw_sampler_new(o->sp, e.m.hp.n_vocab);
-    fprintf(stderr, "Qwen4-35B-A3B chat. Type a message and press Enter; /reset clears the conversation, /quit exits.\n");
-    char line[16384];
+    fprintf(stderr, "Qwen4-35B-A3B chat. Type a message and press Enter; Ctrl-C stops an answer, /reset clears the "
+                    "conversation, /quit or Ctrl-C at the prompt exits.\n");
+    // Ctrl-C: during an answer it stops the answer; at the prompt it ends the chat (and saves the warm start)
+    qw_interrupt_install();
+    char *line = NULL;
+    size_t line_cap = 0;
     // the conversation lives in the context; each turn appends its tokens
     int first = 1;
+    int cut = 0;   // the last answer ended early (Ctrl-C or context): its end-of-turn token is missing
     for (;;) {
         fprintf(stderr, "\n> ");
-        if (!fgets(line, sizeof line, stdin)) break;
-        line[strcspn(line, "\n")] = 0;
+        if (qw_read_line(stdin, &line, &line_cap) < 0) { fprintf(stderr, "\n"); break; }
         if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
-        if (!strcmp(line, "/reset")) { qw_ctx_reset(e.ctx); qw_dec_reset(e.dec); first = 1; continue; }
+        if (!strcmp(line, "/reset")) { qw_ctx_reset(e.ctx); qw_dec_reset(e.dec); first = 1; cut = 0; continue; }
         if (!line[0]) continue;
-        char *buf = malloc(strlen(line) + 1024);
+        // room for the template around the message and the system prompt (the first turn has both)
+        const size_t bcap = strlen(line) + (o->system ? strlen(o->system) : 0) + 512;
+        char *buf = malloc(bcap);
+        int len;
         if (first) {
             const char *roles[1] = { "user" };
             const char *msgs[1] = { line };
-            qw_chat_format(o->system, roles, msgs, 1, o->effort, buf, strlen(line) + 1024);
+            len = qw_chat_format(o->system, roles, msgs, 1, o->effort, buf, bcap);
             first = 0;
         } else {
-            snprintf(buf, strlen(line) + 1024, "\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>%s", line,
-                     !strcmp(o->effort, "off") ? "</think>" : "");
+            len = snprintf(buf, bcap, "%s\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>%s",
+                           cut ? "<|im_end|>" : "", line, !strcmp(o->effort, "off") ? "</think>" : "");
         }
+        if (len < 0 || (size_t) len >= bcap) QW_DIE("could not format the message (%zu bytes)", strlen(line));
         int cap = (int) strlen(buf) + 16;
         int32_t *toks = malloc(sizeof(int32_t) * (size_t) cap);
         int n = qw_tokenize(e.tok, buf, 1, toks, cap);
@@ -558,9 +573,9 @@ static int cmd_chat(const opts *o) {
         double ttft = 0;
         t0 = qw_time();
         // the end-of-turn token stays pending: the next turn's feed puts it in the context first
-        while (!stopped && qw_ctx_pos(e.ctx) + 9 < o->ctx) {
-            int32_t buf[8];
-            const int k = qw_dec_next(e.dec, smp, buf, 8, stop_cb, &e);
+        while (!stopped && !qw_interrupted() && qw_ctx_pos(e.ctx) + QW_DEC_MAX_OUT + 1 < o->ctx) {
+            int32_t buf[QW_DEC_MAX_OUT];
+            const int k = qw_dec_next(e.dec, smp, buf, QW_DEC_MAX_OUT, stop_cb, &e);
             if (k < 0) QW_DIE("forward failed");
             if (!ng) ttft = tp + qw_time() - t0;
             for (int i = 0; i < k; i++) {
@@ -569,10 +584,14 @@ static int cmd_chat(const opts *o) {
                 print_token(&e, buf[i]);
             }
         }
+        // an answer cut short has no end-of-turn token: the next turn starts by closing it
+        cut = !stopped;
+        if (qw_interrupted()) { fprintf(stderr, "\n[stopped]"); qw_interrupt_clear(); }
         printf("\n");
         fflush(stdout);
         footer(&e, ng, qw_time() - t0, ttft);
     }
+    free(line);
     qw_sampler_free(smp);
     engine_close(&e);
     return 0;
@@ -607,8 +626,8 @@ static int cmd_bench(const opts *o_in) {
     double tf = 0;
     t0 = qw_time();
     while (ng < n_gen) {
-        int32_t buf[8];
-        const int k = qw_dec_next(e.dec, smp, buf, n_gen - ng, NULL, NULL);
+        int32_t buf[QW_DEC_MAX_OUT];
+        const int k = qw_dec_next(e.dec, smp, buf, QW_MIN(n_gen - ng, QW_DEC_MAX_OUT), NULL, NULL);
         if (k < 0) QW_DIE("forward failed");
         if (!ng) tf = qw_time() - t0;
         for (int i = 0; i < k; i++) gen[ng++] = buf[i];

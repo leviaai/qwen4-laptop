@@ -9,6 +9,7 @@
 #include "platform.h"
 
 #define MAXR 8   // QW_REC_T in model.c: tokens per checkpointed forward
+_Static_assert(QW_MTP_MAX + 1 <= MAXR, "a verify pass must fit one checkpointed forward");
 
 struct qw_dec {
     qw_ctx *c;
@@ -29,7 +30,7 @@ struct qw_dec {
 qw_dec *qw_dec_new(qw_ctx *c, qw_model *m, int mtp_max, float mtp_conf, float *logits) {
     qw_dec *d = qw_alloc(sizeof *d);
     d->c = c; d->m = m;
-    d->K = QW_MAX(0, QW_MIN(mtp_max, MAXR - 1));
+    d->K = QW_MAX(0, QW_MIN(mtp_max, QW_MTP_MAX));
     d->conf = mtp_conf;
     d->nv = m->hp.n_vocab;
     d->H = m->hp.hc * m->hp.n_embd;
