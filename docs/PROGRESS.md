@@ -167,6 +167,25 @@ with the same numbers as main (check-full run with QWEN4_NO_TUNE=1, so the check
   asan, tsan (WSL) and the Windows tests pass. Still to do with the model (step 5): check that prefetch
   comes out off on the laptop's SSD and on the USB drive, and how long the measurement takes there.
 
+### Step 5 on the laptop (10 Dec): install and the low-RAM start
+Laptop: Intel Core i5-1335U (2 P + 8 E cores, AVX-VNNI), 16.8 GB RAM, internal NVMe; Windows 11 Home.
+- **Pre-release v0.10.0-rc1** (owner approved): Windows exe, Linux binary, repack.py, gguflib.py,
+  install.ps1, SHA256SUMS, built with `QW_VERSION=v0.10.0-rc1 make release release-windows` from a
+  `git -c core.autocrlf=false archive` export (a plain `git archive` on Windows writes CRLF files).
+  Marked pre-release; "Latest" stays v0.9.1-linux.
+- **Real install** with `irm .../v0.10.0-rc1/install.ps1 | iex`, download to the USB drive (D:), model to
+  C:: 54.5 min in all (download ~30 MB/s; repack 1836 s, of which experts.bin 1278 s). Stopping the
+  download (curl killed at 10 GB) ends the installer with its "run it again" message; the second run
+  resumed from byte 11003228160. doctor: SSD 1.31 GB/s random 2 MB reads (one thread).
+- **Bug found: the automatic budget could refuse to start.** With 6.0 GB free (desktop and browser open),
+  auto_budget gave 3.9 GB, and the engine then stopped: "the backbone and buffers alone need 3.9 GB".
+  Fixed: an automatic budget below what the engine needs is raised to that plus a 512 MB expert cache,
+  with a warning (the OS pages other programs out); an explicit `--ram-budget` still stops the engine
+  when too small. The automatic budget is applied after loading, so it can no longer fail the load
+  itself; tune.json keys on the budget before raising. doctor says the same instead of a plain plan
+  line. Checked with 3.5 GB held by another process: starts, warns, answers, peak RSS 3.73 GB, 2.6 tok/s.
+- First answers (cold cache, Defender not excluded, MTP 3): 3.05 tok/s at a 5.0 GB auto budget.
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;

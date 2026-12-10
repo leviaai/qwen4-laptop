@@ -374,10 +374,15 @@ static void engine_open(engine *e, const opts *o) {
     const char *dir = model_dir(o, defdir, sizeof defdir);
     double t0 = qw_time();
     size_t budget = o->ram_budget;
-    if (!budget && !o->force_mmap && (budget = auto_budget(dir)))
+    const int auto_b = !budget && !o->force_mmap;   // the budget follows the free RAM (no --ram-budget)
+    const size_t avail0 = qw_mem_available();      // before loading: the warning below reports this
+    if (auto_b && (budget = auto_budget(dir)))
         fprintf(stderr, "qwen4: %.1f GB of RAM free, the model is %.1f GB: streaming experts from the SSD within %.1f GB (--ram-budget to change)\n",
                 qw_mem_available() / 1e9, model_bytes(dir) / 1e9, budget / 1e9);
-    if (budget) qw_set_ram_budget(budget);
+    const size_t asked = budget;   // tune.json keys on this, the same value tune_prepare looks up
+    // an explicit budget limits the loading too; an automatic one is applied once the fixed part is known
+    // (below), since it may have to grow to what the engine needs
+    if (budget && !auto_b) qw_set_ram_budget(budget);
     if (qw_model_load(&e->m, dir)) exit(1);
     const int nth = o->threads > 0 ? o->threads : qw_cpu_physical_count();
     if (nth > qw_cpu_physical_count())
@@ -409,6 +414,15 @@ static void engine_open(engine *e, const opts *o) {
         const size_t min_cache = 64u << 20;                 // a few dozen cached experts at the least
         // everything but the expert cache; the check and the subtraction use the same sum
         const size_t fixed = used + ngram_cache + margin + ring;
+        // An automatic budget below that (little free RAM, as on an 8 GB laptop with a browser open) runs
+        // anyway with a modest expert cache: the OS makes room by paging other programs out, which beats
+        // refusing to start. An explicit --ram-budget is a limit the user set, so it stays one.
+        const size_t auto_cache = 512u << 20;
+        if (auto_b && fixed + auto_cache > budget) {
+            fprintf(stderr, "qwen4: warning: only %.1f GB of RAM is free, but qwen4 needs %.1f GB: using that; other programs may be "
+                            "moved out of RAM, and closing some makes qwen4 faster\n", avail0 / 1e9, (fixed + auto_cache) / 1e9);
+            budget = fixed + auto_cache;
+        }
         if (fixed + min_cache > budget)
             QW_DIE("--ram-budget %.1f GB is too small: the backbone and buffers alone need %.1f GB", budget / 1e9, (fixed + min_cache) / 1e9);
         np.direct = 1;
@@ -434,7 +448,7 @@ static void engine_open(engine *e, const opts *o) {
         const int nw = o->no_warm ? 0 : qw_experts_warm(e->m.experts, e->hot_path);
         if (nw && o->verbose) fprintf(stderr, "qwen4: warming %d experts from the last run\n", nw);
     }
-    if (g_tune_gen) tune_generation(e, o, dir, budget, xp.direct);
+    if (g_tune_gen) tune_generation(e, o, dir, asked, xp.direct);
     if (o->verbose)
         fprintf(stderr, "qwen4: loaded in %.1fs, kernels %s, %d threads, experts %s (%d cache slots), RAM allocated %.2f GB + backbone %.2f GB\n",
                 qw_time() - t0, qw_k.name, nth, xp.direct ? "direct" : "mmap", qw_experts_get_stats(e->m.experts).slots,
@@ -988,8 +1002,15 @@ static int cmd_doctor(const opts *o) {
     }
     const size_t budget = auto_budget(dir);
     if (!budget) printf("Plan       the whole model fits in free RAM: memory-mapped, fastest mode\n");
-    else printf("Plan       stream experts from the SSD with a %.1f GB RAM budget (backbone %.1f GB stays in RAM)\n", budget / 1e9,
-                file_size(dir, "backbone.bin") / 1e9);
+    else {
+        const double bb = file_size(dir, "backbone.bin") / 1e9;
+        const double least = bb + 1.5;   // backbone + buffers (~1 GB at the default context) + a modest expert cache
+        if (budget / 1e9 >= least)
+            printf("Plan       stream experts from the SSD with a %.1f GB RAM budget (backbone %.1f GB stays in RAM)\n", budget / 1e9, bb);
+        else
+            printf("Plan       stream experts from the SSD; only %.1f GB of RAM is free, so qwen4 will take about %.1f GB anyway\n"
+                   "           (other programs may be moved out of RAM; closing some makes qwen4 faster)\n", qw_mem_available() / 1e9, least);
+    }
     printf("Verdict    %s\n", bad ? "this machine does not meet the requirements" : "OK: run  qwen4 chat");
     if (!bad) printf("           measured speeds per machine: bench/results.csv; on yours: qwen4 bench\n");
     printf("Version    qwen4 %s\n", QW_VERSION);
