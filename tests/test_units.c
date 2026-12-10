@@ -408,6 +408,42 @@ static void test_experts(void) {
     CHECK(cpu < 0.25 * wall, "throttle burns CPU: %.3f s CPU over %.3f s wall", cpu, wall);
     printf("  --io-limit: %.2f s wall, %.3f s CPU (sleeps, does not spin)\n", wall, cpu);
     qw_experts_close(z);
+
+    // layers with different blob sizes: slots per size class, the same number per layer. 4 slots per
+    // layer of 8 KB + 12 KB fit where slots of the largest size held only 6
+    const size_t sz[XL] = { XBLOB, XBLOB + 4096 };
+    xm.layers[0].ex_blob = sz[0]; xm.layers[0].ex_offset = 0;
+    xm.layers[1].ex_blob = sz[1]; xm.layers[1].ex_offset = (int64_t) XE * (int64_t) sz[0];
+    char path[512];
+    snprintf(path, sizeof path, "%s/experts.bin", tmpdir);
+    FILE *f = fopen(path, "wb");
+    uint8_t *buf = malloc(sz[1]);
+    for (int l = 0; l < XL; l++)
+        for (int e = 0; e < XE; e++) {
+            for (size_t i = 0; i < sz[l]; i++) buf[i] = blob_byte(l * XE + e, (int) i);
+            fwrite(buf, 1, sz[l], f);
+        }
+    fclose(f);
+    qw_experts_params mp = { 1, 4 * (sz[0] + sz[1]), 2, 1, 0 };
+    qw_experts *w = qw_experts_open(&xm, mp);
+    CHECK(qw_experts_get_stats(w).slots == 8, "mixed sizes: %d slots (want 8)", qw_experts_get_stats(w).slots);
+    for (int it = 0; it < 500; it++) {
+        const int l = (int) (rnd() % XL), n = 1 + (int) (rnd() % 4);
+        int ids4[4];
+        for (int i = 0; i < n; i++) ids4[i] = (int) (rnd() % XE);
+        qw_experts_request(w, l, ids4, n);
+        for (int i = 0; i < n; i++) {
+            const uint8_t *q = qw_experts_get(w, l, ids4[i]);
+            int good = 1;
+            for (size_t k = 0; k < sz[l]; k += 97) good &= q[k] == blob_byte(l * XE + ids4[i], (int) k);
+            good &= q[sz[l] - 1] == blob_byte(l * XE + ids4[i], (int) sz[l] - 1);
+            if (!good) { CHECK(0, "mixed sizes: blob %d/%d corrupted (iteration %d)", l, ids4[i], it); it = 1 << 30; break; }
+        }
+        qw_experts_release(w, l);
+    }
+    qw_experts_close(w);
+    free(buf);
+    printf("  slots per blob size (8 KB + 12 KB layers: 8 slots, not 6), data intact: %s\n", OK());
 }
 
 // ---------------------------------------------------------------- n-gram row cache (direct mode)

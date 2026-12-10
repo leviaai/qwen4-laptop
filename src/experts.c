@@ -7,6 +7,9 @@
 //    is never part of the long-lived cache: a cold expert can never evict a frequently used one.
 //  - experts used by the current layer are pinned until qw_experts_release().
 //  - one blob (gate|up|down) is one direct read.
+//  - slots come in size classes, one per distinct blob size (layers mix quant types: 1.75 to 2.2 MB
+//    here), with the same number of slots per layer; a miss evicts within its layer's class. One
+//    slot size for all (the largest) wasted ~14% of the cache on this model.
 #include <math.h>
 #include "experts.h"
 #include "platform.h"
@@ -14,6 +17,7 @@
 #define AGE_TOKENS 128
 #define TRANSIENT_SLOTS 48   // bypass ring: misses that may not evict, and prefill streaming (2 x 24)
 #define MAX_JOBS 4096
+#define MAX_CLS 8            // distinct blob sizes (more fall back to the next larger class)
 
 enum { S_EMPTY, S_LOADING, S_READY };
 
@@ -40,6 +44,9 @@ struct qw_experts {
     int n_slots, n_cached;            // n_slots = n_cached + TRANSIENT_SLOTS
     uint8_t *mem;
     slot *slots;
+    size_t *slot_off;                  // slot -> offset in mem (4 KB aligned)
+    int n_cls, cls_first[MAX_CLS + 1]; // cached slots of class c: [cls_first[c], cls_first[c + 1])
+    int layer_cls[QW_MAX_LAYERS];
     int *where;                        // key -> slot or -1
     float *count;                      // key -> use count (aged)
     int transient_next;
@@ -57,7 +64,7 @@ struct qw_experts {
     qw_experts_stats st;
 };
 
-static inline uint8_t *slot_mem(qw_experts *x, int s) { return x->mem + (size_t) s * x->blob_max; }
+static inline uint8_t *slot_mem(qw_experts *x, int s) { return x->mem + x->slot_off[s]; }
 
 static void io_main(void *arg) {
     qw_experts *x = arg;
@@ -123,12 +130,42 @@ qw_experts *qw_experts_open(qw_model *m, qw_experts_params p) {
     x->f = qw_file_open(path, 1);
     if (!x->f) QW_DIE("cannot open %s", path);
     x->blob_max = blob_max_of(m);
-    const size_t n_cached = p.cache_bytes / x->blob_max;
-    if (n_cached > (size_t) (1 << 30)) QW_DIE("expert cache size out of range (%zu bytes)", p.cache_bytes);
-    x->n_cached = (int) n_cached;
+    // size classes: the distinct blob sizes (rounded up to 4 KB), ascending; each layer in the smallest
+    // class that holds its blobs
+    size_t cls_size[MAX_CLS];
+    int cls_layers[MAX_CLS] = { 0 };
+    x->n_cls = 0;
+    for (int il = 0; il < x->n_layers; il++) {
+        const size_t b = (m->layers[il].ex_blob + 4095) & ~(size_t) 4095;
+        int c = 0;
+        while (c < x->n_cls && cls_size[c] != b) c++;
+        if (c == x->n_cls) {
+            if (x->n_cls == MAX_CLS) {   // too many sizes: share the smallest class at least as big
+                int best = -1;
+                for (int k = 0; k < x->n_cls; k++) if (cls_size[k] >= b && (best < 0 || cls_size[k] < cls_size[best])) best = k;
+                if (best < 0) { best = 0; for (int k = 1; k < x->n_cls; k++) if (cls_size[k] > cls_size[best]) best = k; cls_size[best] = b; }
+                c = best;
+            } else cls_size[x->n_cls++] = b;
+        }
+        x->layer_cls[il] = c;
+        cls_layers[c]++;
+    }
+    // the same number of slots for every layer: per_layer * sum of the layers' class sizes <= cache_bytes
+    size_t row = 0;
+    for (int c = 0; c < x->n_cls; c++) row += (size_t) cls_layers[c] * cls_size[c];
+    const size_t per_layer = row ? p.cache_bytes / row : 0;
+    if (per_layer * (size_t) x->n_layers > (size_t) (1 << 30)) QW_DIE("expert cache size out of range (%zu bytes)", p.cache_bytes);
+    x->n_cached = 0;
+    for (int c = 0; c < x->n_cls; c++) { x->cls_first[c] = x->n_cached; x->n_cached += (int) per_layer * cls_layers[c]; }
+    x->cls_first[x->n_cls] = x->n_cached;
     x->n_slots = x->n_cached + TRANSIENT_SLOTS;
-    // slot memory must be 4 KB aligned for O_DIRECT
-    uint8_t *raw = qw_alloc((size_t) x->n_slots * x->blob_max + 4096);
+    x->slot_off = malloc(sizeof(size_t) * (size_t) x->n_slots);
+    size_t off = 0;
+    for (int c = 0; c < x->n_cls; c++)
+        for (int s = x->cls_first[c]; s < x->cls_first[c + 1]; s++) { x->slot_off[s] = off; off += cls_size[c]; }
+    for (int s = x->n_cached; s < x->n_slots; s++) { x->slot_off[s] = off; off += x->blob_max; }   // the ring takes any blob
+    // slot memory must be 4 KB aligned for O_DIRECT (every class size is a 4 KB multiple)
+    uint8_t *raw = qw_alloc(off + 4096);
     x->mem = (uint8_t *) (((uintptr_t) raw + 4095) & ~(uintptr_t) 4095);
     x->slots = calloc((size_t) x->n_slots, sizeof(slot));
     for (int s = 0; s < x->n_slots; s++) { x->slots[s].key = -1; x->slots[s].transient = s >= x->n_cached; }
@@ -165,10 +202,11 @@ static inline int key_of(qw_experts *x, int layer, int id) { return layer * x->n
 
 // pick a slot for key (caller holds the lock). returns -1 if none (prefetch only)
 static int pick_slot(qw_experts *x, int key, int for_prefetch) {
-    // a free cache slot
+    // a free cache slot of the layer's size class
     int victim = -1;
     float vcount = INFINITY;
-    for (int s = 0; s < x->n_cached; s++) {
+    const int c = x->layer_cls[key / x->n_expert];
+    for (int s = x->cls_first[c]; s < x->cls_first[c + 1]; s++) {
         slot *sl = &x->slots[s];
         if (sl->key < 0) return s;
         if (sl->pins || sl->state == S_LOADING) continue;
