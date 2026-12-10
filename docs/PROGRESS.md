@@ -64,6 +64,10 @@ with the older ones.
     It stays off.
   - vs llama.cpp in RAM: generation +6% (MTP off) and +38% (MTP on), prompt -25% (84.0 vs 112.5).
   - README table replaced with these rows.
+- **Merged and released (10 Dec, owner approved):** main fast-forwarded to review-fixes; `v0.9.1-linux` built
+  with `make release` from a clean `git archive` of the tag, and install.sh points at it. A git archive
+  export has no history, so `git describe` gave "unknown": the Makefile now takes `QW_VERSION` from the
+  environment (`QW_VERSION=v0.9.1-linux make release`).
 - Not fixed: gcc warns that `snprintf` in main.c `dump_tap` (debug tensor dump names) may truncate to
   64 bytes. Debug path only.
 

@@ -29,9 +29,10 @@ $(B)/bench_prompt.h: bench/prompt.txt | $(B)
 
 $(B)/main.o: $(B)/bench_prompt.h $(B)/version.h
 
-# version string from git, rewritten only when it changes (so main.o rebuilds only then)
+# version string from git, rewritten only when it changes (so main.o rebuilds only then).
+# A git archive export has no git history: set QW_VERSION (e.g. QW_VERSION=v0.9.1-linux make release).
 $(B)/version.h: FORCE | $(B)
-	@v="#define QW_VERSION \"$$(git describe --tags --always --dirty 2>/dev/null || echo unknown)\""; \
+	@v="#define QW_VERSION \"$${QW_VERSION:-$$(git describe --tags --always --dirty 2>/dev/null || echo unknown)}\""; \
 	 [ "$$(cat $@ 2>/dev/null)" = "$$v" ] || echo "$$v" > $@
 .PHONY: FORCE
 FORCE:
