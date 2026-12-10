@@ -63,7 +63,7 @@ static void usage(void) {
         "  --no-warm         do not preload the experts that were hot in the last run (cold benchmarks)\n"
         "  --prefetch        read the next layer's predicted experts early (off by default: slower on the SSDs measured so far)\n"
         "  --ctx N           context length (default 8192, max 32768)\n"
-        "  tune              measure this machine again: threads, MTP drafts and prefetch (the first run of\n"
+        "  tune              measure this machine again: threads and MTP drafts (the first run of\n"
         "                    run, chat or bench does it once; saved in tune.json; options above still win)\n"
         "  --no-tune         use the built-in defaults instead of tune.json (also QWEN4_NO_TUNE=1)\n");
     exit(1);
@@ -264,12 +264,13 @@ static double tune_run(engine *e, qw_sampler *smp, const int32_t *toks, int n, i
     return ng / (qw_time() - t0);
 }
 
-// Short greedy generations at each MTP draft length (and with prefetch when experts stream from the
-// SSD), each on another slice of the benchmark document so that its experts are not all cached already.
-// Every draft length runs twice, in opposite orders, and keeps its better run. Prefetch is measured in
-// off/on pairs whose order alternates, so that the expert cache warming up over the runs (or any other
-// drift) favours neither: it is turned on only when it wins every pair and is clearly faster overall.
+// Short greedy generations with MTP at 3 drafts and off, each on another slice of the benchmark document
+// so that its experts are not all cached already, in the order 3, 0, 0, 3: the expert cache warming up
+// over the runs (or any other drift) favours neither. 1 or 2 drafts were never the best on any machine
+// measured, and prefetch never paid (two server SSDs, a laptop NVMe), so neither is measured: five short
+// runs in all (a few minutes on a laptop at ~3 tok/s, instead of 8-9 with fifteen).
 static void tune_generation(engine *e, const opts *o, const char *dir, size_t budget, int streaming) {
+    (void) streaming;
     g_tune_gen = 0;
     fprintf(stderr, "qwen4: measuring generation with this disk and RAM budget (once; a few minutes)\n");
     const int cap = (int) strlen(qw_bench_prompt) + 16;
@@ -278,44 +279,25 @@ static void tune_generation(engine *e, const opts *o, const char *dir, size_t bu
     qw_sampler_params gp = { 0 };
     gp.repeat_penalty = 1.0f;
     qw_sampler *smp = qw_sampler_new(gp, e->m.hp.n_vocab);
-    const int kmax = qw_dec_mtp(e->dec);
-    int ks[QW_MTP_MAX + 1], nk = 0;
-    for (int k = QW_MIN(kmax, 3); k >= 0; k--) ks[nk++] = k;
-    int pf = 0;
+    const int kon = QW_MIN(qw_dec_mtp(e->dec), 3);   // 0 when the model has no MTP head
+    const int pf = o->prefetch;
     int slice = 0;
-    tune_run(e, smp, toks, n, slice++, ks[0], pf, o->batch);   // warm-up: first reads, threads, cache
-    double speed[QW_MTP_MAX + 1] = { 0 };
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < nk; i++) {
-            const int j = pass ? nk - 1 - i : i;
-            speed[j] = QW_MAX(speed[j], tune_run(e, smp, toks, n, slice++, ks[j], pf, o->batch));
-        }
-    int best = 0;
-    for (int i = 0; i < nk; i++) {
-        fprintf(stderr, "  MTP %d drafts: %.2f tok/s\n", ks[i], speed[i]);
-        if (speed[i] > speed[best]) best = i;
+    tune_run(e, smp, toks, n, slice++, kon, pf, o->batch);   // warm-up: first reads, threads, cache
+    double on = 0, off = 0;
+    if (kon > 0) {
+        on += tune_run(e, smp, toks, n, slice++, kon, pf, o->batch);
+        off += tune_run(e, smp, toks, n, slice++, 0, pf, o->batch);
+        off += tune_run(e, smp, toks, n, slice++, 0, pf, o->batch);
+        on += tune_run(e, smp, toks, n, slice++, kon, pf, o->batch);
+        on /= 2, off /= 2;
+        fprintf(stderr, "  MTP %d drafts: %.2f tok/s, off: %.2f tok/s\n", kon, on, off);
     }
-    double tok_s = speed[best];
-    if (streaming) {
-        enum { PAIRS = 3 };
-        double off = 0, on = 0;
-        int wins = 0;
-        for (int r = 0; r < PAIRS; r++) {
-            double a, b;   // a: prefetch off, b: on; off first in even pairs, on first in odd ones
-            if (r & 1) { b = tune_run(e, smp, toks, n, slice++, ks[best], 1, o->batch); a = tune_run(e, smp, toks, n, slice++, ks[best], 0, o->batch); }
-            else       { a = tune_run(e, smp, toks, n, slice++, ks[best], 0, o->batch); b = tune_run(e, smp, toks, n, slice++, ks[best], 1, o->batch); }
-            off += a / PAIRS;
-            on += b / PAIRS;
-            wins += b > a;
-        }
-        pf = wins == PAIRS && on > 1.03 * off;   // only when clearly faster: it costs SSD reads
-        fprintf(stderr, "  prefetch off %.2f, on %.2f tok/s (on faster in %d of %d pairs)\n", off, on, wins, PAIRS);
-        tok_s = pf ? on : off;
-    }
+    const int k = kon > 0 && on >= off ? kon : 0;
+    const double tok_s = k ? on : off;
     // back to a fresh state with the chosen settings
     qw_ctx_reset(e->ctx);
     qw_dec_reset(e->dec);
-    qw_dec_set_mtp(e->dec, ks[best]);
+    qw_dec_set_mtp(e->dec, k);
     qw_ctx_set_prefetch(e->ctx, pf);
     qw_dec_reset_stats(e->dec);
     qw_experts_reset_stats(e->m.experts);
@@ -324,19 +306,19 @@ static void tune_generation(engine *e, const opts *o, const char *dir, size_t bu
     memset(&g_tune_now, 0, sizeof g_tune_now);
     snprintf(g_tune_now.model, sizeof g_tune_now.model, "%s", dir);
     g_tune_now.budget = budget;
-    g_tune_now.mtp_max = ks[best];
-    g_tune_now.prefetch = pf;
+    g_tune_now.mtp_max = k;
+    g_tune_now.prefetch = 0;   // not measured (see above); kept in tune.json for older versions
     g_tune_now.tok_s = tok_s;
     g_tune_have = 1;
     qw_tune_put(&g_tune, &g_tune_now);
     if (qw_tune_save(&g_tune, g_tune_path)) fprintf(stderr, "qwen4: cannot write %s\n", g_tune_path);
-    fprintf(stderr, "qwen4: using MTP %d drafts, prefetch %s (saved in %s)\n", ks[best], pf ? "on" : "off", g_tune_path);
+    fprintf(stderr, "qwen4: using MTP %d drafts (saved in %s)\n", k, g_tune_path);
 }
 
 static size_t auto_budget(const char *dir);
 
 // Before the engine starts: threads from tune.json (measured now if missing, or made on another CPU);
-// MTP and prefetch from it when it was measured with this model folder and a similar RAM budget,
+// MTP drafts from it when they were measured with this model folder and a similar RAM budget,
 // otherwise measured once the model is loaded. Options given on the command line always win.
 static void tune_prepare(opts *o) {
     if (!qw_tune_path(g_tune_path, sizeof g_tune_path)) return;
@@ -363,9 +345,10 @@ static void tune_prepare(opts *o) {
         g_tune_now = *g;
         g_tune_have = 1;
         if (!o->mtp_set) o->mtp_max = g->mtp_max;
-        if (!o->prefetch_set) o->prefetch = g->prefetch == 1;
-    } else if (!o->mtp_set && !o->prefetch_set) {
-        g_tune_gen = 1;   // either option on the command line means "don't measure": tune.json keeps only measured settings
+        // prefetch from tune.json is ignored: older versions measured it, too noisily (one box picked
+        // "on" against every other measurement); it is off unless --prefetch is given
+    } else if (!o->mtp_set) {
+        g_tune_gen = 1;   // an MTP option on the command line means "don't measure": tune.json keeps only measured settings
     }
 }
 
@@ -1036,7 +1019,7 @@ static int cmd_tune(opts *o) {
         printf("no model at %s: measured the threads only\n", dir);
     }
     printf("threads %d (%.1f GB/s on the test workload)", g_tune.threads, g_tune.thread_gbs);
-    if (g_tune_have) printf(", MTP %d drafts, prefetch %s, %.2f tok/s", g_tune_now.mtp_max, g_tune_now.prefetch ? "on" : "off", g_tune_now.tok_s);
+    if (g_tune_have) printf(", MTP %d drafts, %.2f tok/s", g_tune_now.mtp_max, g_tune_now.tok_s);
     if (g_tune.ngen > 1) printf(" (tune.json holds results for %d model folders/RAM budgets)", g_tune.ngen);
     printf("\nsaved in %s\n", g_tune_path);
     return 0;

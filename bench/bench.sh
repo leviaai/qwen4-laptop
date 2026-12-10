@@ -10,7 +10,9 @@
 #        hex affinity mask, e.g. F = the first 4 logical CPUs, set through PowerShell),
 #        QWEN4 (engine binary, default ./qwen4, built first; e.g. ./qwen4.exe from Git Bash on Windows),
 #        ENGINE_ARGS (extra qwen4 flags, e.g. --mtp), NOTE (free text for the notes column),
-#        WARM=1 (allow the warm start; by default runs are cold: --no-warm)
+#        WARM=1 (allow the warm start; by default runs are cold: --no-warm),
+#        LLAMA_ARGS (extra llama-bench flags, e.g. "-r 1": one repetition instead of five),
+#        PYTHON (default python3; "py -3" on Windows)
 #
 # Memory bandwidth cannot be throttled and llama.cpp has no RAM budget, so llama.cpp rows are
 # "none" (unlimited) unless run on a real machine with that much RAM.
@@ -75,9 +77,10 @@ fi
 
 if [ "$WHAT" = llama ] || [ "$WHAT" = both ]; then
   # llama-bench: pp512 and tg256, CPU only, same thread count
-  j=$("${PIN[@]}" "$LLAMA/llama-bench" -m "$GGUF" -p 512 -n 256 -t "$THREADS" -o json 2>/dev/null)
-  pp=$(echo "$j" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(round(x["avg_ts"],2) for x in d if x["n_prompt"]>0))')
-  tg=$(echo "$j" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(round(x["avg_ts"],2) for x in d if x["n_gen"]>0))')
-  build=$(echo "$j" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["build_commit"])')
+  # shellcheck disable=SC2086
+  j=$("${PIN[@]}" "$LLAMA/llama-bench" -m "$GGUF" -p 512 -n 256 -t "$THREADS" ${LLAMA_ARGS:-} -o json 2>/dev/null)
+  pp=$(echo "$j" | ${PYTHON:-python3} -c 'import json,sys; d=json.load(sys.stdin); print(next(round(x["avg_ts"],2) for x in d if x["n_prompt"]>0))')
+  tg=$(echo "$j" | ${PYTHON:-python3} -c 'import json,sys; d=json.load(sys.stdin); print(next(round(x["avg_ts"],2) for x in d if x["n_gen"]>0))')
+  build=$(echo "$j" | ${PYTHON:-python3} -c 'import json,sys; print(json.load(sys.stdin)[0]["build_commit"])')
   row none "llama.cpp,$pp,$tg,,,,,,,llama.cpp $build"
 fi
