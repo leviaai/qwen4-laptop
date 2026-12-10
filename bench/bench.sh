@@ -38,7 +38,14 @@ OUT=bench/results.csv
 PIN=()
 if [ -n "${CPUSET:-}" ]; then
   if [ "$WIN" = 1 ]; then   # start, then set the process's affinity: its worker threads start later
-    PIN=(powershell -NoProfile -Command '$m=[Convert]::ToInt64($args[0],16); $q=$args[2..($args.Count-1)] | % { if ($_ -match "\s") { "`"$_`"" } else { $_ } }; $p=Start-Process -FilePath $args[1] -ArgumentList $q -NoNewWindow -PassThru; $p.ProcessorAffinity=[IntPtr]$m; $p.WaitForExit(); exit $p.ExitCode' "$CPUSET")
+    AFF=$(mktemp --suffix=.ps1); trap 'rm -f "$AFF"' EXIT
+    cat > "$AFF" <<'PS'
+$m = [Convert]::ToInt64($args[0], 16); $exe = $args[1]
+$q = $args[2..($args.Count - 1)] | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
+$p = Start-Process -FilePath $exe -ArgumentList $q -NoNewWindow -PassThru
+$p.ProcessorAffinity = [IntPtr]$m; $p.WaitForExit(); exit $p.ExitCode
+PS
+    PIN=(powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$AFF")" "$CPUSET")
   else PIN=(taskset -c "$CPUSET"); fi
 fi
 HDR="date,commit,machine,cpu,threads,ram_cap,io_limit,disk,engine,prompt_tps,gen_tps,ttft_s,peak_rss_gb,ssd_mb_per_tok,expert_hit,mtp_accept,sustained_tps,notes"
