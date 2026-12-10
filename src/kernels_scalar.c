@@ -474,6 +474,7 @@ void qw_dequant_row(int type, const void *src, float *y, int n) {
 }
 
 static void silu_scalar(int n, float *y, const float *x);
+static void sigmoid_scalar(int n, float *y, const float *x);
 static void swiglu_scalar(int n, float *y, const float *x, const float *g);
 static double softmax_exp_scalar(int n, float *y, const float *x, float max);
 static void axpy_f16_scalar(int n, float *y, const qw_f16 *x, float a) {
@@ -483,6 +484,7 @@ static void axpy_f16_scalar(int n, float *y, const qw_f16 *x, float a) {
 void qw_kernels_init_scalar(qw_kernels *k) {
     memset(k, 0, sizeof(*k));
     k->silu = silu_scalar;
+    k->sigmoid = sigmoid_scalar;
     k->swiglu = swiglu_scalar;
     k->softmax_exp = softmax_exp_scalar;
     k->axpy_f16 = axpy_f16_scalar;
@@ -529,6 +531,14 @@ static void silu_scalar(int n, float *y, const float *x) {
     const int nv = n & ~7;
     for (int i = 0; i < nv; i++) y[i] = x[i] / (1.0f + qw_ggml_expf(0.0f - x[i]));
     for (int i = nv; i < n; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
+}
+
+// the vector exp in whole groups of 8, libm for the rest (as silu): libm's expf is slow on some C
+// libraries (MinGW's: ~50 ns), and the hyper-connection gates take ~8000 sigmoids per token per mixer
+static void sigmoid_scalar(int n, float *y, const float *x) {
+    const int nv = n & ~7;
+    for (int i = 0; i < nv; i++) y[i] = 1.0f / (1.0f + qw_ggml_expf(0.0f - x[i]));
+    for (int i = nv; i < n; i++) y[i] = 1.0f / (1.0f + expf(-x[i]));
 }
 
 static void swiglu_scalar(int n, float *y, const float *x, const float *g) {

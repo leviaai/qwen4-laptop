@@ -159,6 +159,10 @@ static void test_elementwise(void) {
     for (int i = 0; i < N; i++) bad += memcmp(&y1[i], &y2[i], 4) != 0;
     printf("  silu     n=%d  %s\n", N, bad ? "NOT bit-identical" : "bit-identical  ok");
     failures += bad != 0; bad = 0;
+    sc.sigmoid(N, y1, x); av.sigmoid(N, y2, x);
+    for (int i = 0; i < N; i++) bad += memcmp(&y1[i], &y2[i], 4) != 0;
+    printf("  sigmoid  n=%d  %s\n", N, bad ? "NOT bit-identical" : "bit-identical  ok");
+    failures += bad != 0; bad = 0;
     sc.swiglu(N, y1, x, g); av.swiglu(N, y2, x, g);
     for (int i = 0; i < N; i++) bad += memcmp(&y1[i], &y2[i], 4) != 0;
     printf("  swiglu   n=%d  %s\n", N, bad ? "NOT bit-identical" : "bit-identical  ok");

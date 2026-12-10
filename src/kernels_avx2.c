@@ -323,6 +323,13 @@ static void silu_avx2(int n, float *y, const float *x) {
     for (; i < n; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
 }
 
+static void sigmoid_avx2(int n, float *y, const float *x) {
+    int i = 0;
+    for (; i + 7 < n; i += 8)
+        _mm256_storeu_ps(y + i, _mm256_div_ps(_mm256_set1_ps(1), _mm256_add_ps(_mm256_set1_ps(1), v_expf(_mm256_sub_ps(_mm256_setzero_ps(), _mm256_loadu_ps(x + i))))));
+    for (; i < n; i++) y[i] = 1.0f / (1.0f + expf(-x[i]));
+}
+
 static void swiglu_avx2(int n, float *y, const float *x, const float *g) {
     int i = 0;
     for (; i + 7 < n; i += 8) _mm256_storeu_ps(y + i, _mm256_mul_ps(v_silu(_mm256_loadu_ps(x + i)), _mm256_loadu_ps(g + i)));
@@ -543,6 +550,7 @@ void qw_kernels_init_avx2(qw_kernels *k) {
     qw_kernels_init_scalar(k);
     k->name = "avx2";
     k->silu = silu_avx2;
+    k->sigmoid = sigmoid_avx2;
     k->swiglu = swiglu_avx2;
     k->softmax_exp = softmax_exp_avx2;
     k->axpy_f16 = axpy_f16_avx2;

@@ -16,6 +16,7 @@ typedef struct {
     void (*dot_rows[QW_NTYPES])(int n, const void *w, size_t row_bytes, int nr, const void *x, float *out);
     // elementwise ops with ggml's exact numerics (AVX2 path: ggml_v_expf in blocks of 8, libm tail)
     void (*silu)(int n, float *y, const float *x);                    // y = x * sigmoid(x)
+    void (*sigmoid)(int n, float *y, const float *x);                 // y = 1 / (1 + exp(-x)); y may be x
     void (*swiglu)(int n, float *y, const float *x, const float *g);  // y = silu(x) * g
     double (*softmax_exp)(int n, float *y, const float *x, float max);// y = exp(x - max); returns the sum
     void (*axpy_f16)(int n, float *y, const qw_f16 *x, float a);      // y += a * x (fused multiply-add)

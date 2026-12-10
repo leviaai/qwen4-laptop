@@ -88,6 +88,15 @@ static size_t max_qrow;   // bytes of the largest quantized activation row
 
 static inline float silu(float x) { return x / (1.0f + expf(-x)); }
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+// y[i] *= sigmoid(g[i]) with the vector sigmoid (chunks of 256: whole groups of 8, as the kernel expects)
+static inline void mul_sigmoid(int n, float *y, const float *g) {
+    float s[256];
+    for (int i0 = 0; i0 < n; i0 += 256) {
+        const int m = QW_MIN(256, n - i0);
+        qw_k.sigmoid(m, s, g + i0);
+        for (int i = 0; i < m; i++) y[i0 + i] *= s[i];
+    }
+}
 static inline float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 // y = x / sqrt(mean(x^2) + eps) * w  (w may be NULL)
@@ -115,9 +124,9 @@ static void rope(float *v, int n_rot, int pos, float base) {
 
 // ---------------------------------------------------------------- profiling (qwen4 -v)
 // Wall time per section, accumulated over the whole run. Sections nest (moe contains moe.*).
-enum { P_PLE, P_HCMIX, P_HCCOMB, P_DN, P_DN_IN, P_DN_CONV, P_DN_CORE, P_DN_OUT, P_QSA, P_MOE, P_MOE_ROUTE, P_MOE_SHEXP,
+enum { P_PLE, P_HCMIX, P_HC_NORM, P_HC_DOWN, P_HC_UP, P_HC_GATE, P_HCCOMB, P_DN, P_DN_IN, P_DN_CONV, P_DN_CORE, P_DN_OUT, P_QSA, P_MOE, P_MOE_ROUTE, P_MOE_SHEXP,
        P_MOE_GU, P_MOE_ACT, P_MOE_DOWN, P_MOE_SUM, P_HEAD, P_QUANT, P_NPROF };
-static const char *prof_name[P_NPROF] = { "ple (n-gram)", "hc mixer", "hc combine", "deltanet", "  dn in-proj", "  dn conv+norm",
+static const char *prof_name[P_NPROF] = { "ple (n-gram)", "hc mixer", "  hc norms", "  hc down", "  hc up", "  hc gate", "hc combine", "deltanet", "  dn in-proj", "  dn conv+norm",
     "  dn recurrence", "  dn gate+out-proj", "sparse attention", "moe", "  router", "  shared expert", "  experts gate/up",
     "  swiglu+quant", "  experts down", "  weighted sum", "head (logits)", "act quantize (all matmuls)" };
 static double prof_t[P_NPROF];
@@ -319,11 +328,13 @@ static void hc_gate_task(void *ctx, int task, int thread) {
     const int E = h->n_embd, HC = h->hc, H = HC * E;
     const int per = E / j->slice, t = task / j->slice, i0 = (task % j->slice) * per;
     const float inv = 1.0f / (float) HC;
-    const float *xn = j->c->xn + (size_t) t * H, *g = j->c->g + (size_t) t * H;
+    const float *xn = j->c->xn + (size_t) t * H;
+    float *g = j->c->g + (size_t) t * H;
     float *o = j->x + (size_t) t * E;
+    for (int s = 0; s < HC; s++) qw_k.sigmoid(per, g + s * E + i0, g + s * E + i0);   // this task's slice, in place
     for (int i = i0; i < i0 + per; i++) {
-        float acc = xn[i] * sigmoidf(g[i]);
-        for (int s = 1; s < HC; s++) acc += xn[s * E + i] * sigmoidf(g[s * E + i]);
+        float acc = xn[i] * g[i];
+        for (int s = 1; s < HC; s++) acc += xn[s * E + i] * g[s * E + i];
         o[i] = acc * inv;
     }
 }
@@ -333,9 +344,9 @@ static void hc_mix(qw_ctx *c, int T, const float *norm_w, const qw_mat *down, co
     const int HC = h->hc, H = HC * h->n_embd, LR = h->hc_lr;
     hc_job hj = { c, T, norm_w, x, QW_MAX(1, QW_MIN(16, 2 * qw_pool_size() / T)) };
     while (h->n_embd % hj.slice) hj.slice--;
-    qw_pool_run(hc_norm_task, &hj, T * HC);
+    PROF(P_HC_NORM, qw_pool_run(hc_norm_task, &hj, T * HC));
     const int nlo = down->rows;   // LR + HC with inject, LR without
-    qw_matmul(down, c->xn, T, H, c->lo, nlo, c->qscratch);
+    PROF(P_HC_DOWN, qw_matmul(down, c->xn, T, H, c->lo, nlo, c->qscratch));
     const float inv = 1.0f / (float) HC;
     for (int t = 0; t < T; t++) {
         float *l = c->lo + (size_t) t * nlo;
@@ -344,8 +355,8 @@ static void hc_mix(qw_ctx *c, int T, const float *norm_w, const qw_mat *down, co
         qw_vec_silu(LR, l, l);
     }
     // gate = up . silu(lo); up takes the first LR entries of each lo row
-    qw_matmul(up, c->lo, T, nlo, c->g, H, c->qscratch);
-    qw_pool_run(hc_gate_task, &hj, T * hj.slice);
+    PROF(P_HC_UP, qw_matmul(up, c->lo, T, nlo, c->g, H, c->qscratch));
+    PROF(P_HC_GATE, qw_pool_run(hc_gate_task, &hj, T * hj.slice));
 }
 
 // R_s += 2 sigmoid(inject_s) * o
@@ -540,7 +551,7 @@ static void dn_gate_task(void *ctx, int task, int thread) {
     float *oh = j->core + (size_t) t * NV * S + v * S;
     const float *z = j->qkvz + (size_t) t * ldz + conv_ch + v * S;
     rms_norm(oh, L->ssm_norm, oh, S, h->eps);
-    for (int i = 0; i < S; i++) oh[i] *= sigmoidf(z[i]);
+    mul_sigmoid(S, oh, z);
 }
 
 static void deltanet(qw_ctx *c, int il, int T, const float *x, float *o) {
@@ -761,7 +772,7 @@ static void qsa(qw_ctx *c, int il, int T, int pos0, const float *x, float *o) {
         for (int hh = 0; hh < NH; hh++) {
             float *out = q + ((size_t) t * NH + hh) * D;
             const float *gate = qg + (size_t) t * 2 * NH * D + hh * 2 * D + D;
-            for (int i = 0; i < D; i++) out[i] *= sigmoidf(gate[i]);
+            mul_sigmoid(D, out, gate);
         }
     c->st.t_attn += qw_time() - t0;
     MATMUL(L->wo, q, T, NH * D, o, E);
