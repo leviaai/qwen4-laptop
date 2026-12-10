@@ -8,12 +8,13 @@
 #include "platform.h"
 #include "quants.h"
 
-#define TUNE_VERSION 1
+#include <math.h>
+
+// version 2: one MTP/prefetch result per model folder and budget, in "results"; version 1 had one, at the top level
+#define TUNE_VERSION 2
 
 void qw_tune_init(qw_tune *t) {
     memset(t, 0, sizeof *t);
-    t->mtp_max = -1;
-    t->prefetch = -1;
 }
 
 int qw_tune_path(char *buf, size_t n) {
@@ -22,28 +23,79 @@ int qw_tune_path(char *buf, size_t n) {
     return snprintf(buf, n, "%s" QW_PATH_SEP "tune.json", d) < (int) n;
 }
 
+int qw_tune_budget_close(size_t a, size_t b) {
+    if (!a || !b) return a == b;
+    const double r = (double) a / (double) b;
+    return r > 0.8 && r < 1.25;
+}
+
+const qw_tune_gen *qw_tune_find(const qw_tune *t, const char *model, size_t budget) {
+    const qw_tune_gen *best = NULL;
+    double best_d = 0;
+    for (int i = 0; i < t->ngen; i++) {
+        const qw_tune_gen *g = &t->gen[i];
+        if (strcmp(g->model, model) || !qw_tune_budget_close(g->budget, budget)) continue;
+        const double d = budget ? fabs(log((double) g->budget / (double) budget)) : 0;
+        if (!best || d <= best_d) { best = g; best_d = d; }   // on a tie the newer one
+    }
+    return best;
+}
+
+void qw_tune_put(qw_tune *t, const qw_tune_gen *g) {
+    int at = -1;
+    for (int i = 0; i < t->ngen; i++)
+        if (!strcmp(t->gen[i].model, g->model) && qw_tune_budget_close(t->gen[i].budget, g->budget)) at = i;
+    if (at < 0 && t->ngen == QW_TUNE_MAX_GEN) at = 0;   // full: the oldest goes
+    if (at >= 0) {   // the new result goes to the end (newest)
+        memmove(&t->gen[at], &t->gen[at + 1], sizeof t->gen[0] * (size_t) (t->ngen - at - 1));
+        t->ngen--;
+    }
+    t->gen[t->ngen++] = *g;
+}
+
+// one result from a JSON object; 0 if it is incomplete or out of range
+static int gen_from_json(qw_tune_gen *g, const json *o) {
+    const char *model = json_str(json_get(o, "model"), "");
+    const int64_t budget = json_int(json_get(o, "budget"), -1);
+    const int64_t k = json_int(json_get(o, "mtp_max"), -1), pf = json_int(json_get(o, "prefetch"), -1);
+    if (!*model || strlen(model) >= sizeof g->model || budget < 0 || k < 0 || k > 6 || (pf != 0 && pf != 1)) return 0;
+    memset(g, 0, sizeof *g);
+    snprintf(g->model, sizeof g->model, "%s", model);
+    g->budget = (size_t) budget;
+    g->mtp_max = (int) k;
+    g->prefetch = (int) pf;
+    g->tok_s = json_num(json_get(o, "tok_s"), 0);
+    return 1;
+}
+
 int qw_tune_load(qw_tune *t, const char *path) {
     qw_tune_init(t);
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    char buf[8192];
-    const size_t n = fread(buf, 1, sizeof buf - 1, f);
+    enum { CAP = 1 << 20 };   // QW_TUNE_MAX_GEN results with long, escaped paths stay well under this
+    char *buf = malloc(CAP);
+    if (!buf) { fclose(f); return -1; }
+    const size_t n = fread(buf, 1, CAP - 1, f);
     fclose(f);
     buf[n] = 0;
     json *j = json_parse(buf, NULL, 0);
+    free(buf);
     if (!j) return -1;
     int rc = -1;
-    if (json_int(json_get(j, "version"), 0) == TUNE_VERSION) {
+    const int64_t v = json_int(json_get(j, "version"), 0);
+    if (v == 1 || v == TUNE_VERSION) {
         snprintf(t->cpu, sizeof t->cpu, "%s", json_str(json_get(j, "cpu"), ""));
         t->threads = (int) json_int(json_get(j, "threads"), 0);
         t->thread_gbs = json_num(json_get(j, "thread_gbs"), 0);
-        snprintf(t->model, sizeof t->model, "%s", json_str(json_get(j, "model"), ""));
-        t->budget = (size_t) json_int(json_get(j, "budget"), 0);
-        t->mtp_max = (int) json_int(json_get(j, "mtp_max"), -1);
-        t->prefetch = (int) json_int(json_get(j, "prefetch"), -1);
-        t->tok_s = json_num(json_get(j, "tok_s"), 0);
         if (t->threads < 0 || t->threads > 1024) t->threads = 0;
-        if (t->mtp_max > 6) t->mtp_max = -1;
+        qw_tune_gen g;
+        if (v == 1) {
+            if (gen_from_json(&g, j)) qw_tune_put(t, &g);
+        } else {
+            const json *r = json_get(j, "results");
+            for (int i = 0; r && i < json_len(r); i++)
+                if (gen_from_json(&g, json_at(r, i))) qw_tune_put(t, &g);
+        }
         rc = 0;
     }
     json_free(j);
@@ -70,10 +122,14 @@ int qw_tune_save(const qw_tune *t, const char *path) {
     if (!f) return -1;
     fprintf(f, "{\n  \"version\": %d,\n  \"cpu\": ", TUNE_VERSION);
     put_str(f, t->cpu);
-    fprintf(f, ",\n  \"threads\": %d,\n  \"thread_gbs\": %.2f,\n  \"model\": ", t->threads, t->thread_gbs);
-    put_str(f, t->model);
-    fprintf(f, ",\n  \"budget\": %zu,\n  \"mtp_max\": %d,\n  \"prefetch\": %d,\n  \"tok_s\": %.2f\n}\n",
-            t->budget, t->mtp_max, t->prefetch, t->tok_s);
+    fprintf(f, ",\n  \"threads\": %d,\n  \"thread_gbs\": %.2f,\n  \"results\": [", t->threads, t->thread_gbs);
+    for (int i = 0; i < t->ngen; i++) {
+        const qw_tune_gen *g = &t->gen[i];
+        fprintf(f, "%s\n    {\"model\": ", i ? "," : "");
+        put_str(f, g->model);
+        fprintf(f, ", \"budget\": %zu, \"mtp_max\": %d, \"prefetch\": %d, \"tok_s\": %.2f}", g->budget, g->mtp_max, g->prefetch, g->tok_s);
+    }
+    fprintf(f, "%s]\n}\n", t->ngen ? "\n  " : "");
     return fclose(f) ? -1 : 0;
 }
 

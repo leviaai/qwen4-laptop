@@ -153,6 +153,20 @@ with the same numbers as main (check-full run with QWEN4_NO_TUNE=1, so the check
 - tune.json holds one record: the 16G run replaced the 8G one, so switching budgets re-measures each time.
 - MTP 3 drafts is right here at both budgets (the disk is fast); the 1 GB/s rows say 0 drafts on slow disks.
 
+
+### Tuner fixes after the box (10 Dec, laptop): on branch `windows-port`, not yet run with the model
+- Prefetch is measured in 3 off/on pairs whose order alternates (off-on, on-off, off-on), each run on its
+  own slice of the benchmark document, so cache warm-up and drift favour neither side. It is turned on only
+  when it wins all 3 pairs and its mean is > 3% above off's. Prints both means and the pair count. The
+  recorded tok/s is the mean of the chosen setting. Costs 4 more short runs than before (a minute or two).
+- tune.json is version 2: up to 8 MTP/prefetch results, one per model folder and RAM budget (within 20%);
+  the closest budget is used, a new measurement replaces the one at a close budget, and the oldest goes
+  when all 8 are used. A new thread count from `qwen4 tune` drops the results (they were measured with the
+  old count). Version 1 files still load (their one result is kept), so nobody re-measures on upgrade.
+- Unit tests cover the replacement, eviction, budget matching, version 1 files and the round trip; make test,
+  asan, tsan (WSL) and the Windows tests pass. Still to do with the model (step 5): check that prefetch
+  comes out off on the laptop's SSD and on the USB drive, and how long the measurement takes there.
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;

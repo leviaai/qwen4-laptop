@@ -44,9 +44,9 @@ qwen4 tune                                   # measure this machine again (e.g. 
 ```
 
 The first `chat`, `run` or `bench` measures the machine once: the thread count (a few seconds), then, with
-the model loaded, the number of MTP drafts and whether prefetch helps with your disk and RAM (about a
-minute). The result is kept in `tune.json` in the cache folder (`~/.cache/qwen4`, or
-`%LOCALAPPDATA%\qwen4\cache` on Windows) and used from then on. `--no-tune` uses the built-in defaults instead.
+the model loaded, the number of MTP drafts and whether prefetch helps with your disk and RAM (a minute or
+two). The results are kept in `tune.json` in the cache folder (`~/.cache/qwen4`, or
+`%LOCALAPPDATA%\qwen4\cache` on Windows), one per RAM budget, and used from then on. `--no-tune` uses the built-in defaults instead.
 
 Useful options: `--ram-budget 8G` caps all memory the engine uses. Without it, the engine keeps the whole model memory-mapped
 if it fits in free RAM, and otherwise streams from the SSD within free RAM minus 1 GB (2 GB on Windows). Other options: `-t N` for threads

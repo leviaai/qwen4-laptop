@@ -481,32 +481,65 @@ static void test_ngram(void) {
 static void test_tuner(void) {
     printf("self-tuner\n");
     const int section_start = failures;
-    qw_tune a, b;
+    static qw_tune a, b;   // ~8 KB each
     qw_tune_init(&a);
     snprintf(a.cpu, sizeof a.cpu, "Some CPU \"X\" @ 3GHz");
     a.threads = 6;
     a.thread_gbs = 41.25;
-    snprintf(a.model, sizeof a.model, "C:\\Users\\Zo\xc3\xab \"q\"\\model\ttab");
-    a.budget = (size_t) 7 << 30;
-    a.mtp_max = 2;
-    a.prefetch = 0;
-    a.tok_s = 9.5;
+    const char *odd = "C:\\Users\\Zo\xc3\xab \"q\"\\model\ttab";
+    const size_t G = (size_t) 1 << 30;
+    qw_tune_gen g = { .budget = 7 * G, .mtp_max = 2, .prefetch = 0, .tok_s = 9.5 };
+    snprintf(g.model, sizeof g.model, "%s", odd);
+    qw_tune_put(&a, &g);
+    g.budget = 16 * G; g.mtp_max = 3; g.prefetch = 1; g.tok_s = 12.25;
+    qw_tune_put(&a, &g);
+    g.budget = 15 * G / 2; g.mtp_max = 1; g.prefetch = 0; g.tok_s = 8.0;   // 7.5G: replaces the 7G result
+    qw_tune_put(&a, &g);
+    CHECK(a.ngen == 2 && a.gen[0].budget == 16 * G && a.gen[1].budget == 15 * G / 2 && a.gen[1].mtp_max == 1,
+          "replacing a close budget: %d results, [0] %zu, [1] %zu", a.ngen, a.gen[0].budget, a.gen[1].budget);
+    const qw_tune_gen *f1 = qw_tune_find(&a, odd, 72 * G / 10), *f2 = qw_tune_find(&a, odd, 15 * G);
+    CHECK(f1 && f1->mtp_max == 1 && f2 && f2->mtp_max == 3, "find by budget");
+    CHECK(!qw_tune_find(&a, odd, 11 * G) && !qw_tune_find(&a, "/other", 16 * G) && !qw_tune_find(&a, odd, 0), "found a result that does not apply");
+
     char path[400];
     snprintf(path, sizeof path, "%s" QW_PATH_SEP "sub" QW_PATH_SEP "tune.json", tmpdir);
     CHECK(!qw_tune_save(&a, path), "cannot save %s", path);
     CHECK(!qw_tune_load(&b, path), "cannot load %s", path);
-    CHECK(!strcmp(a.cpu, b.cpu) && !strcmp(a.model, b.model), "strings changed: [%s] [%s]", b.cpu, b.model);
-    CHECK(b.threads == 6 && b.budget == a.budget && b.mtp_max == 2 && b.prefetch == 0 && fabs(b.tok_s - 9.5) < 1e-9 && fabs(b.thread_gbs - 41.25) < 1e-9,
-          "numbers changed: %d %zu %d %d %g %g", b.threads, b.budget, b.mtp_max, b.prefetch, b.tok_s, b.thread_gbs);
-    // a file that is not ours, or from another version, reads as "not measured"
+    CHECK(!strcmp(a.cpu, b.cpu) && b.ngen == 2 && !strcmp(b.gen[0].model, odd) && !strcmp(b.gen[1].model, odd),
+          "strings changed: [%s] %d [%s]", b.cpu, b.ngen, b.gen[0].model);
+    CHECK(b.threads == 6 && fabs(b.thread_gbs - 41.25) < 1e-9, "numbers changed: %d %g", b.threads, b.thread_gbs);
+    for (int i = 0; i < 2 && b.ngen == 2; i++)
+        CHECK(b.gen[i].budget == a.gen[i].budget && b.gen[i].mtp_max == a.gen[i].mtp_max && b.gen[i].prefetch == a.gen[i].prefetch &&
+              fabs(b.gen[i].tok_s - a.gen[i].tok_s) < 1e-9, "result %d changed: %zu %d %d %g", i, b.gen[i].budget, b.gen[i].mtp_max, b.gen[i].prefetch, b.gen[i].tok_s);
+    // full: the oldest goes
+    for (int i = 0; i < QW_TUNE_MAX_GEN; i++) {
+        snprintf(g.model, sizeof g.model, "/m%d", i);
+        g.budget = 8 * G;
+        qw_tune_put(&a, &g);
+    }
+    CHECK(a.ngen == QW_TUNE_MAX_GEN && !strcmp(a.gen[0].model, "/m0") && !qw_tune_find(&a, odd, 15 * G / 2), "dropping the oldest: %d results", a.ngen);
+    // a saved empty list, and a version 1 file (one result at the top level) still read
+    qw_tune_init(&a);
+    a.threads = 3;
+    CHECK(!qw_tune_save(&a, path) && !qw_tune_load(&b, path) && b.threads == 3 && b.ngen == 0, "empty result list");
     FILE *f = fopen(path, "wb");
+    fputs("{\"version\": 1, \"cpu\": \"C\", \"threads\": 4, \"thread_gbs\": 1.5, \"model\": \"/m\", \"budget\": 100, "
+          "\"mtp_max\": 1, \"prefetch\": 0, \"tok_s\": 3}", f);
+    fclose(f);
+    CHECK(!qw_tune_load(&b, path) && b.threads == 4 && b.ngen == 1 && b.gen[0].budget == 100 && b.gen[0].mtp_max == 1, "version 1 file");
+    f = fopen(path, "wb");
+    fputs("{\"version\": 1, \"cpu\": \"C\", \"threads\": 4, \"model\": \"\", \"budget\": 0, \"mtp_max\": -1, \"prefetch\": -1}", f);
+    fclose(f);
+    CHECK(!qw_tune_load(&b, path) && b.threads == 4 && b.ngen == 0, "version 1 file without generation results");
+    // a file that is not ours, or from another version, reads as "not measured"
+    f = fopen(path, "wb");
     fputs("{\"version\": 99, \"threads\": 4}", f);
     fclose(f);
-    CHECK(qw_tune_load(&b, path) && b.threads == 0 && b.mtp_max == -1, "accepted another version");
+    CHECK(qw_tune_load(&b, path) && b.threads == 0 && b.ngen == 0, "accepted another version");
     f = fopen(path, "wb");
-    fputs("{\"version\": 1, \"threads\": 4, \"mtp_ma", f);
+    fputs("{\"version\": 2, \"threads\": 4, \"results\": [{\"mtp_ma", f);
     fclose(f);
-    CHECK(qw_tune_load(&b, path) && b.threads == 0, "accepted a cut-off file");
+    CHECK(qw_tune_load(&b, path) && b.threads == 0 && b.ngen == 0, "accepted a cut-off file");
     remove(path);
     snprintf(path, sizeof path, "%s" QW_PATH_SEP "sub", tmpdir);
 #ifdef _WIN32
@@ -514,7 +547,7 @@ static void test_tuner(void) {
 #else
     rmdir(path);
 #endif
-    printf("  tune.json round trip, other versions and cut-off files: %s\n", OK());
+    printf("  tune.json: results per budget, round trip, version 1, other versions, cut-off files: %s\n", OK());
 
     const int s2 = failures;
     qw_cpu_init_kernels(0);
