@@ -1,0 +1,2 @@
+// Windows resources for qwen4.exe: the application manifest (resource type 24 = RT_MANIFEST).
+1 24 "src/windows.manifest"

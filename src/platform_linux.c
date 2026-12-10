@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 #include <immintrin.h>
@@ -68,10 +69,57 @@ size_t qw_mem_available(void) {
     return avail;
 }
 
+size_t qw_mem_total(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    size_t kb = 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "MemTotal: %zu kB", &kb) == 1) break;
+    fclose(f);
+    return kb * 1024;
+}
+
 size_t qw_peak_rss(void) {
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
     return (size_t) ru.ru_maxrss * 1024;
+}
+
+double qw_cpu_seconds(void) {
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return (double) (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) + 1e-6 * (double) (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+}
+
+void qw_platform_init(void) {}
+
+// ---------------------------------------------------------------- folders
+
+static int home_sub(char *buf, size_t n, const char *sub) {
+    const char *h = getenv("HOME");
+    if (!h || !*h) return 0;
+    return snprintf(buf, n, "%s/%s", h, sub) < (int) n;
+}
+int qw_app_dir(char *buf, size_t n) { return home_sub(buf, n, ".qwen4"); }
+int qw_cache_dir(char *buf, size_t n) { return home_sub(buf, n, ".cache/qwen4"); }
+
+int qw_mkdirs(const char *path) {
+    char p[4096];
+    if (snprintf(p, sizeof p, "%s", path) >= (int) sizeof p) return -1;
+    for (char *s = p + 1; *s; s++)
+        if (*s == '/') { *s = 0; if (mkdir(p, 0755) && errno != EEXIST) return -1; *s = '/'; }
+    return mkdir(p, 0755) && errno != EEXIST ? -1 : 0;
+}
+
+int64_t qw_path_size(const char *path) {
+    struct stat st;
+    return stat(path, &st) ? -1 : (int64_t) st.st_size;
+}
+
+int64_t qw_disk_free(const char *path) {
+    struct statvfs vf;
+    return statvfs(path, &vf) ? -1 : (int64_t) vf.f_bavail * (int64_t) vf.f_frsize;
 }
 
 double qw_time(void) {
@@ -230,32 +278,56 @@ int qw_cpu_count(void) {
     return (int) sysconf(_SC_NPROCESSORS_ONLN);
 }
 
-// physical cores among the CPUs this process may use: SMT siblings share execution units and
-// memory bandwidth, and the spin-waiting worker pool slows down badly when two workers share a core
+// a CPU list as the kernel writes it ("0-3,8,10-11") into a set; 0 if the file is missing
+static int read_cpu_list(const char *path, cpu_set_t *set) {
+    char buf[1024];
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    const int ok = fgets(buf, sizeof buf, f) != NULL;
+    fclose(f);
+    if (!ok) return 0;
+    CPU_ZERO(set);
+    char *p = buf;
+    while (*p >= '0' && *p <= '9') {
+        int a = (int) strtol(p, &p, 10), b = a;
+        if (*p == '-') b = (int) strtol(p + 1, &p, 10);
+        for (int k = a; k <= b && k < CPU_SETSIZE; k++) CPU_SET(k, set);
+        if (*p == ',') p++; else break;
+    }
+    return 1;
+}
+
+// physical cores among the CPUs in set: SMT siblings share execution units and memory bandwidth,
+// and the spin-waiting worker pool slows down badly when two workers share a core
+static int count_cores(const cpu_set_t *set) {
+    cpu_set_t seen, sib;
+    CPU_ZERO(&seen);
+    int n = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (!CPU_ISSET(cpu, set) || CPU_ISSET(cpu, &seen)) continue;
+        n++;
+        char path[128];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        if (read_cpu_list(path, &sib)) CPU_OR(&seen, &seen, &sib);
+    }
+    return n;
+}
+
 int qw_cpu_physical_count(void) {
     cpu_set_t set;
     if (sched_getaffinity(0, sizeof set, &set)) return qw_cpu_count();
-    int seen[CPU_SETSIZE] = { 0 }, n = 0;
-    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
-        if (!CPU_ISSET(cpu, &set) || seen[cpu]) continue;
-        n++;
-        char path[128], buf[256];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        if (fgets(buf, sizeof buf, f)) {
-            // formats: "3,19" or "3-4"
-            char *p = buf;
-            while (*p) {
-                int a = (int) strtol(p, &p, 10), b = a;
-                if (*p == '-') b = (int) strtol(p + 1, &p, 10);
-                for (int k = a; k <= b && k < CPU_SETSIZE; k++) seen[k] = 1;
-                if (*p == ',') p++; else break;
-            }
-        }
-        fclose(f);
-    }
+    const int n = count_cores(&set);
     return n > 0 ? n : qw_cpu_count();
+}
+
+// Intel hybrid CPUs list their performance cores in /sys/devices/cpu_core/cpus
+int qw_cpu_perf_count(void) {
+    cpu_set_t set, perf;
+    if (sched_getaffinity(0, sizeof set, &set) || !read_cpu_list("/sys/devices/cpu_core/cpus", &perf))
+        return qw_cpu_physical_count();
+    CPU_AND(&perf, &perf, &set);
+    const int n = count_cores(&perf);
+    return n > 0 ? n : qw_cpu_physical_count();
 }
 
 // ---------------------------------------------------------------- threads

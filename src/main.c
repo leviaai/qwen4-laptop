@@ -9,12 +9,9 @@
 // Developer options: --tokens FILE.i32 (raw token ids), --dump DIR (intermediate tensors of the prompt),
 //                    --out-tokens FILE (write generated ids), --mmap, --scalar
 #include <math.h>
-#include <sys/resource.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
 #include "decode.h"
-#include "../build/bench_prompt.h"   // generated from bench/prompt.txt
-#include "../build/version.h"        // QW_VERSION, from git describe
+#include "bench_prompt.h"   // generated from bench/prompt.txt into the build folder
+#include "version.h"        // QW_VERSION, from git describe
 #include "common.h"
 #include "cpu.h"
 #include "experts.h"
@@ -140,7 +137,7 @@ typedef struct { char name[64]; float *data; size_t n, cap; int per; } dump_t;
 static struct { dump_t d[1024]; int n; char seen[1024][64]; int seen_n[1024]; int n_seen; } D;
 
 static void dump_tap(void *ud, const char *name, int layer, const float *data, int per, int n_tokens) {
-    char base[64], full[64];
+    char base[48], full[64];   // tensor names are short; 48 leaves room for ".N" in full
     if (layer >= 0) snprintf(base, sizeof base, "%s-%d", name, layer); else snprintf(base, sizeof base, "%s", name);
     // repeated names within one forward call get .1, .2 like llama.cpp's graph callbacks
     int k = 0, si = -1;
@@ -169,8 +166,8 @@ static void route_tap(void *ud, int layer, const int32_t *ids, const float *w, i
 
 static void dump_write(const char *dir) {
     char path[1200];
-    snprintf(path, sizeof path, "mkdir -p '%s/tensors'", dir);
-    if (system(path)) QW_DIE("cannot create %s", dir);
+    snprintf(path, sizeof path, "%s/tensors", dir);
+    if (qw_mkdirs(path)) QW_DIE("cannot create %s", path);
     snprintf(path, sizeof path, "%s/tensors.tsv", dir);
     FILE *idx = fopen(path, "w");
     for (int i = 0; i < D.n; i++) {
@@ -198,15 +195,20 @@ typedef struct {
 
 static const char *model_dir(const opts *o, char *buf, size_t n) {
     const char *dir = o->model_dir ? o->model_dir : getenv("QWEN4_MODEL");
-    if (!dir) { snprintf(buf, n, "%s/.qwen4/model", getenv("HOME") ? getenv("HOME") : "."); dir = buf; }
+    if (!dir) {
+        char app[1000];   // leaves room for "/model" in the callers' 1024-byte buffer
+        if (!qw_app_dir(app, sizeof app)) snprintf(app, sizeof app, ".");
+        snprintf(buf, n, "%s" QW_PATH_SEP "model", app);
+        dir = buf;
+    }
     return dir;
 }
 
 static size_t file_size(const char *dir, const char *name) {
     char p[1200];
     snprintf(p, sizeof p, "%s/%s", dir, name);
-    struct stat st;
-    return stat(p, &st) ? 0 : (size_t) st.st_size;
+    const int64_t s = qw_path_size(p);
+    return s < 0 ? 0 : (size_t) s;
 }
 
 static size_t model_bytes(const char *dir) {
@@ -277,10 +279,9 @@ static void engine_open(engine *e, const opts *o) {
     e->dec = qw_dec_new(e->ctx, &e->m, o->mtp_max, o->mtp_conf, e->logits);
     // warm start: per model folder, in the user's cache directory
     e->hot_path[0] = 0;
-    if (xp.direct && getenv("HOME")) {
-        char d[1024];
-        snprintf(d, sizeof d, "%s/.cache/qwen4", getenv("HOME"));
-        mkdir(d, 0755);
+    char d[1024];
+    if (xp.direct && qw_cache_dir(d, sizeof d)) {
+        qw_mkdirs(d);
         uint32_t hsh = 2166136261u;
         for (const char *q = dir; *q; q++) hsh = (hsh ^ (uint8_t) *q) * 16777619u;
         snprintf(e->hot_path, sizeof e->hot_path, "%s/hot-%08x.bin", d, hsh);
@@ -337,8 +338,7 @@ static void prefill(engine *e, const opts *o, const int32_t *toks, int n, int du
             n_am += m;
             if (i + m == n) {
                 char path[1200];
-                snprintf(path, sizeof path, "mkdir -p '%s'", o->dump_dir);
-                if (system(path)) QW_DIE("mkdir failed");
+                if (qw_mkdirs(o->dump_dir)) QW_DIE("cannot create %s", o->dump_dir);
                 snprintf(path, sizeof path, "%s/argmax.i32", o->dump_dir);
                 FILE *f = fopen(path, "wb"); fwrite(am, 4, (size_t) n_am, f); fclose(f);
                 snprintf(path, sizeof path, "%s/logits_last.f32", o->dump_dir);
@@ -350,10 +350,31 @@ static void prefill(engine *e, const opts *o, const int32_t *toks, int n, int du
     }
 }
 
+// A token can end inside a UTF-8 character (byte-level BPE): hold back an unfinished character until
+// the next token completes it, so a console never shows half of one as junk.
+static char out_pend[8];
+static int n_pend;
+
+static void out_flush(void) {
+    if (n_pend) fwrite(out_pend, 1, (size_t) n_pend, stdout);
+    n_pend = 0;
+    fflush(stdout);
+}
+
 static void print_token(engine *e, int32_t t) {
-    char buf[512];
-    int l = qw_token_to_bytes(e->tok, t, buf, sizeof buf);
-    fwrite(buf, 1, (size_t) l, stdout);
+    char buf[520];
+    memcpy(buf, out_pend, (size_t) n_pend);
+    const int l = n_pend + qw_token_to_bytes(e->tok, t, buf + n_pend, sizeof buf - (size_t) n_pend);
+    if (l <= 0) return;
+    // the last character's lead byte, and how long that character should be
+    int lead = l - 1;
+    while (lead > 0 && lead > l - 4 && ((uint8_t) buf[lead] & 0xC0) == 0x80) lead--;
+    const uint8_t c = (uint8_t) buf[lead];
+    const int want = c >= 0xF0 && c < 0xF8 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    const int keep = lead >= 0 && l - lead < want && c >= 0xC0 && c < 0xF8 ? l - lead : 0;
+    fwrite(buf, 1, (size_t) (l - keep), stdout);
+    memcpy(out_pend, buf + l - keep, (size_t) keep);
+    n_pend = keep;
     fflush(stdout);
 }
 
@@ -463,8 +484,7 @@ static int cmd_run(const opts *o) {
     int32_t *gen = malloc(sizeof(int32_t) * (size_t) (o->n_gen + 1));
     int ng = 0;
     qw_prof_reset();
-    struct rusage ru0, ru1;
-    getrusage(RUSAGE_SELF, &ru0);
+    const double cpu0 = qw_cpu_seconds();
     qw_experts_reset_stats(e.m.experts);
     t0 = qw_time();
     double ttft = 0;
@@ -484,16 +504,15 @@ static int cmd_run(const opts *o) {
     }
     double t_gen = qw_time() - t0;
     if (qw_interrupted()) fprintf(stderr, "\n[stopped]");
+    out_flush();
     if (!o->no_stream) printf("\n");
     fflush(stdout);
     footer(&e, ng, t_gen, ttft);
     if (o->out_tokens) { FILE *f = fopen(o->out_tokens, "wb"); fwrite(gen, 4, (size_t) ng, f); fclose(f); }
-    getrusage(RUSAGE_SELF, &ru1);
+    const double cpu = qw_cpu_seconds() - cpu0;
     if (o->verbose) {
         print_stats(&e, n, t_prompt, ng, t_gen);
         qw_prof_print(stderr, ng);
-        const double cpu = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) + 1e-6 * (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) +
-                           (ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) + 1e-6 * (ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec);
         fprintf(stderr, "generation CPU time %.1fs over %.1fs wall with %d threads = %.0f%% busy (spin-waiting counts as busy)\n",
                 cpu, t_gen, qw_pool_size(), 100 * cpu / (t_gen * qw_pool_size()));
     }
@@ -586,6 +605,7 @@ static int cmd_chat(const opts *o) {
         }
         // an answer cut short has no end-of-turn token: the next turn starts by closing it
         cut = !stopped;
+        out_flush();
         if (qw_interrupted()) { fprintf(stderr, "\n[stopped]"); qw_interrupt_clear(); }
         printf("\n");
         fflush(stdout);
@@ -760,31 +780,35 @@ static int cmd_kld(const opts *o_in) {
 
 // ---------------------------------------------------------------- doctor: can this machine run the model?
 static int cmd_doctor(const opts *o) {
-    char defdir[1024], line[512], cpu[256] = "unknown";
+    char defdir[1024], cpu[64];
     const char *dir = model_dir(o, defdir, sizeof defdir);
     int bad = 0;
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    while (f && fgets(line, sizeof line, f))
-        if (sscanf(line, "model name : %255[^\n]", cpu) == 1) break;
-    if (f) fclose(f);
-    printf("CPU        %s, %d cores / %d threads\n", cpu, qw_cpu_physical_count(), qw_cpu_count());
+    qw_cpu_brand(cpu, sizeof cpu);
+    const int cores = qw_cpu_physical_count(), perf = qw_cpu_perf_count();
+    if (perf < cores) printf("CPU        %s, %d cores (%d performance, %d efficiency) / %d threads\n", cpu, cores, perf, cores - perf, qw_cpu_count());
+    else printf("CPU        %s, %d cores / %d threads\n", cpu, cores, qw_cpu_count());
     const int avx2 = qw_cpu_has_avx2();
     printf("  AVX2+FMA+F16C  %s\n", avx2 ? "yes" : "NO  (required: this CPU cannot run the engine)");
     printf("  AVX-VNNI       %s\n", qw_cpu_has_avxvnni() ? "yes" : "no (optional)");
     bad |= !avx2;
-    size_t total = 0;
-    f = fopen("/proc/meminfo", "r");
-    while (f && fgets(line, sizeof line, f)) if (sscanf(line, "MemTotal: %zu kB", &total) == 1) break;
-    if (f) fclose(f);
-    total *= 1024;
+    const size_t total = qw_mem_total();
     const size_t avail = qw_mem_available();
     printf("RAM        %.1f GB total, %.1f GB free%s\n", total / 1e9, avail / 1e9, total < (7500ull << 20) ? "  (under 8 GB: not supported)" : "");
     bad |= total < (7500ull << 20);
-    struct statvfs vf;
     const size_t have = model_bytes(dir);
-    if (statvfs(qw_path_exists(dir) ? dir : (getenv("HOME") ? getenv("HOME") : "."), &vf) == 0) {
-        const double free_gb = (double) vf.f_bavail * vf.f_frsize / 1e9;
-        printf("Disk       %.0f GB free at %s%s\n", free_gb, qw_path_exists(dir) ? dir : "$HOME",
+    // free space on the disk the model folder is (or would be) on: its nearest existing parent
+    char at[1024];
+    snprintf(at, sizeof at, "%s", dir);
+    while (!qw_path_exists(at)) {
+        char *cut = strrchr(at, '/'), *cut2 = strrchr(at, '\\');
+        if (cut2 > cut) cut = cut2;
+        if (!cut || cut == at) { snprintf(at, sizeof at, "."); break; }
+        *cut = 0;
+    }
+    const int64_t free_b = qw_disk_free(at);
+    if (free_b >= 0) {
+        const double free_gb = free_b / 1e9;
+        printf("Disk       %.0f GB free at %s%s\n", free_gb, at,
                !have && free_gb < 40 ? "  (the model needs ~36 GB plus room: not enough)" : "");
         bad |= !have && free_gb < 40;
     }
@@ -826,6 +850,7 @@ static int cmd_doctor(const opts *o) {
 }
 
 int main(int argc, char **argv) {
+    qw_platform_init();
     if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version"))) { printf("qwen4 %s\n", QW_VERSION); return 0; }
     // doctor reports a missing AVX2 instead of exiting
     if (argc > 1 && !strcmp(argv[1], "doctor")) { opts o; parse(&o, argc, argv); return cmd_doctor(&o); }

@@ -3,6 +3,28 @@
 #include <math.h>
 #include "kernels.h"
 
+// The reference must round like the FMA instruction the AVX2 kernels use. glibc's fmaf does; MinGW's
+// does not (it rounds the product first: a different result for about 1 in 5 inputs, measured). So on
+// Windows compute it exactly: the product is exact in double, the sum is rounded to odd, and then a
+// single rounding to float gives the correctly rounded fused result.
+#if defined(_WIN32) && !defined(__FMA__)
+#include <string.h>
+static float qw_fmaf(float a, float b, float c) {
+    const double p = (double) a * (double) b;
+    double s = p + (double) c;
+    if (!isfinite(s)) return (float) s;
+    const double bp = s - p, err = (p - (s - bp)) + ((double) c - bp);   // s + err == p + c exactly
+    if (err != 0) {
+        uint64_t u;
+        memcpy(&u, &s, 8);
+        if (!(u & 1)) { u += (err > 0) == (s > 0) ? 1 : (uint64_t) -1; memcpy(&s, &u, 8); }
+    }
+    return (float) s;
+}
+#else
+#define qw_fmaf fmaf
+#endif
+
 const int8_t qw_kvalues_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
 qw_kernels qw_k;
@@ -139,7 +161,7 @@ static float dot_f32(int n, const void *vw, const void *vx) {
     const int np = n & ~31;
     for (int i = 0; i < np; i += 32)
         for (int j = 0; j < 4; j++)
-            for (int l = 0; l < 8; l++) a[j][l] = fmaf(w[i + 8 * j + l], x[i + 8 * j + l], a[j][l]);
+            for (int l = 0; l < 8; l++) a[j][l] = qw_fmaf(w[i + 8 * j + l], x[i + 8 * j + l], a[j][l]);
     float r[8], t0[4];
     for (int l = 0; l < 8; l++) r[l] = (a[0][l] + a[2][l]) + (a[1][l] + a[3][l]);
     for (int l = 0; l < 4; l++) t0[l] = r[l] + r[l + 4];
@@ -455,7 +477,7 @@ static void silu_scalar(int n, float *y, const float *x);
 static void swiglu_scalar(int n, float *y, const float *x, const float *g);
 static double softmax_exp_scalar(int n, float *y, const float *x, float max);
 static void axpy_f16_scalar(int n, float *y, const qw_f16 *x, float a) {
-    for (int i = 0; i < n; i++) y[i] = fmaf(a, qw_f16_to_f32(x[i]), y[i]);
+    for (int i = 0; i < n; i++) y[i] = qw_fmaf(a, qw_f16_to_f32(x[i]), y[i]);
 }
 
 void qw_kernels_init_scalar(qw_kernels *k) {
@@ -486,20 +508,20 @@ static inline uint32_t f_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u
 
 float qw_ggml_expf(float x) {
     const float r = 0x1.8p23f;
-    const float z = fmaf(x, 0x1.715476p+0f, r);
+    const float z = qw_fmaf(x, 0x1.715476p+0f, r);
     const float n = z - r;
-    const float b = fmaf(-n, 0x1.7f7d1cp-20f, fmaf(-n, 0x1.62e4p-1f, x));
+    const float b = qw_fmaf(-n, 0x1.7f7d1cp-20f, qw_fmaf(-n, 0x1.62e4p-1f, x));
     const uint32_t e = f_bits(z) << 23;
     const float k = bits_f(e + f_bits(1.0f));
     const int c = fabsf(n) > 126.0f;
     const float u = b * b;
-    const float j = fmaf(fmaf(fmaf(0x1.0e4020p-7f, b, 0x1.573e2ep-5f), u, fmaf(0x1.555e66p-3f, b, 0x1.fffdb6p-2f)), u, 0x1.ffffecp-1f * b);
-    if (!c) return fmaf(j, k, k);
+    const float j = qw_fmaf(qw_fmaf(qw_fmaf(0x1.0e4020p-7f, b, 0x1.573e2ep-5f), u, qw_fmaf(0x1.555e66p-3f, b, 0x1.fffdb6p-2f)), u, 0x1.ffffecp-1f * b);
+    if (!c) return qw_fmaf(j, k, k);
     const uint32_t g = n <= 0.0f ? 0x82000000u : 0u;
     const float s1 = bits_f(g + 0x7f000000u);
     const float s2 = bits_f(e - g);
     if (fabsf(n) > 192.0f) return s1 * s1;
-    return fmaf(s2, j, s2) * s1;
+    return qw_fmaf(s2, j, s2) * s1;
 }
 
 static void silu_scalar(int n, float *y, const float *x) {

@@ -4,14 +4,16 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <fcntl.h>
 #include <math.h>
-#include <pthread.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <signal.h>
-#include <sys/resource.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#endif
 #include "../src/common.h"
 #include "../src/decode.h"
 #include "../src/experts.h"
@@ -31,11 +33,7 @@ static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
 
 static char tmpdir[256];
 
-static double cpu_seconds(void) {
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
-    return ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + 1e-6 * (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
-}
+static double cpu_seconds(void) { return qw_cpu_seconds(); }
 
 // ---------------------------------------------------------------- sampler
 
@@ -505,6 +503,89 @@ static void test_read_line(void) {
     CHECK(qw_time() >= t, "qw_sleep_until woke early");
 }
 
+#ifdef _WIN32
+
+// In a child with a console of its own (hidden): the first Ctrl-C interrupts a console read on the main
+// thread and only sets the flag; the second ends the process the default way (STATUS_CONTROL_C_EXIT).
+static void send_ctrl_c(void *arg) {
+    (void) arg;
+    Sleep(200);
+    GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);   // every process on this console: the child alone
+}
+
+static int ctrl_c_child(const char *result_path) {
+    if (!freopen("CONIN$", "r", stdin)) return 3;   // the child's own console, not a pipe
+    qw_interrupt_install();
+    qw_thread *th = qw_thread_start(send_ctrl_c, NULL);
+    char *line = NULL;
+    size_t cap = 0;
+    const long n = qw_read_line(stdin, &line, &cap);   // nobody types: only Ctrl-C ends this
+    FILE *f = fopen(result_path, "wb");
+    if (!f) return 4;
+    fputc(n == -1 && qw_interrupted() ? 'A' : 'B', f);
+    fclose(f);
+    qw_thread_join(th);
+    GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);   // second Ctrl-C: the default handler ends the process
+    Sleep(5000);
+    return 0;   // not reached
+}
+
+static void test_interrupt(void) {
+    char exe[MAX_PATH], cmd[2 * MAX_PATH + 64], result[512];
+    snprintf(result, sizeof result, "%s\\ctrl_c_result.txt", tmpdir);
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" --ctrl-c-child \"%s\"", exe, result);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    fflush(stdout);
+    if (!CreateProcessA(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CHECK(0, "cannot start the Ctrl-C child (error %lu)", GetLastError());
+        return;
+    }
+    DWORD code = 0;
+    if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) {   // a missed Ctrl-C leaves the read blocked
+        TerminateProcess(pi.hProcess, 99);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    }
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    int got = '?';
+    FILE *f = fopen(result, "rb");
+    if (f) { got = fgetc(f); fclose(f); }
+    CHECK(got == 'A', "first Ctrl-C did not interrupt the console read (child said '%c', exit code %#lx)", got, code);
+    CHECK(code == 0xC000013A, "second Ctrl-C did not end the process (exit code %#lx)", code);
+    printf("  lines of any length, CR LF, end of input; Ctrl-C interrupts a read, twice ends the process: %s\n",
+           OK());
+}
+
+static int make_tmpdir(void) {
+    char base[MAX_PATH];
+    if (!GetTempPathA(sizeof base, base)) return 0;
+    snprintf(tmpdir, sizeof tmpdir, "%sqwen4-units-%lu-%lu", base, GetCurrentProcessId(), GetTickCount());
+    return CreateDirectoryA(tmpdir, NULL) != 0;
+}
+
+static void remove_tmpdir(void) {   // the tests leave only files in it
+    char pat[300], p[600];
+    snprintf(pat, sizeof pat, "%s\\*", tmpdir);
+    WIN32_FIND_DATAA d;
+    HANDLE h = FindFirstFileA(pat, &d);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            snprintf(p, sizeof p, "%s\\%s", tmpdir, d.cFileName);
+            DeleteFileA(p);
+        } while (FindNextFileA(h, &d));
+        FindClose(h);
+    }
+    RemoveDirectoryA(tmpdir);
+}
+
+#else
+
 static void send_sigint(void *arg) {
     (void) arg;
     struct timespec ts = { 0, 200 * 1000000L };
@@ -547,9 +628,27 @@ static void test_interrupt(void) {
            OK());
 }
 
-int main(void) {
+static int make_tmpdir(void) {
     snprintf(tmpdir, sizeof tmpdir, "%s/qwen4-units-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
-    if (!mkdtemp(tmpdir)) { perror("mkdtemp"); return 1; }
+    return mkdtemp(tmpdir) != NULL;
+}
+
+static void remove_tmpdir(void) {
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmpdir);
+    if (system(cmd)) {}
+}
+
+#endif
+
+int main(int argc, char **argv) {
+    qw_platform_init();
+#ifdef _WIN32
+    if (argc == 3 && !strcmp(argv[1], "--ctrl-c-child")) return ctrl_c_child(argv[2]);
+#else
+    (void) argc; (void) argv;
+#endif
+    if (!make_tmpdir()) { perror("cannot make a temporary folder"); return 1; }
     _Static_assert(QW_MTP_MAX + 1 < QW_STREAM_MIN_T, "an MTP verify pass stays below the prefill threshold");
     test_sampler();
     test_chat_format();
@@ -558,9 +657,7 @@ int main(void) {
     test_ngram();
     test_read_line();
     test_interrupt();
-    char cmd[300];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmpdir);
-    if (system(cmd)) {}
+    remove_tmpdir();
     printf(failures ? "FAILED (%d)\n" : "all unit tests passed\n", failures);
     return failures != 0;
 }

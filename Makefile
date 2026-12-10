@@ -1,16 +1,39 @@
-# qwen4-laptop engine (Linux). There is no Windows build yet: it comes with milestone M9 (see docs/SPEC.md).
+# qwen4-laptop engine. `make` builds ./qwen4 for Linux; `make windows` cross-compiles qwen4.exe and its
+# tests with MinGW-w64 (from Linux or WSL: apt install mingw-w64).
 CC      ?= gcc
 # EXTRA: added to every compile and link (make asan / make tsan set it, with their own build folder)
 EXTRA   ?=
-BASE    := -std=c11 -O2 -g -Wall -Wextra -Winit-self -Wuninitialized -Wno-unused-parameter -D_GNU_SOURCE -fno-fast-math $(EXTRA)
+TARGET  ?= linux
+B       := build
+
+ifeq ($(TARGET),windows)
+WIN_CC   ?= x86_64-w64-mingw32-gcc
+WINDRES  ?= x86_64-w64-mingw32-windres
+CC       := $(WIN_CC)
+PLATFORM := src/platform_win.c
+EXE      := .exe
+# C99 printf/scanf (%zu, %lld) instead of the old msvcrt ones. GCC assumes a 32-byte aligned stack for
+# AVX spills, which Windows does not give: have the assembler use unaligned moves (GCC bug 54412).
+OSFLAGS  := -D__USE_MINGW_ANSI_STDIO=1 -Wa,-muse-unaligned-vector-move
+# static: no MinGW DLLs to ship; an 8 MB main-thread stack as on Linux
+LDLIBS   := -static -lpsapi -Wl,--stack,8388608
+RES_OBJ  = $(B)/windows_res.o
+else
+PLATFORM := src/platform_linux.c
+EXE      :=
+OSFLAGS  :=
+LDLIBS   := -lm -lpthread
+RES_OBJ  :=
+endif
+
+BASE    := -std=c11 -O2 -g -Wall -Wextra -Winit-self -Wuninitialized -Wno-unused-parameter -D_GNU_SOURCE -fno-fast-math \
+           -I$(B) $(OSFLAGS) $(EXTRA)
 PLAIN   := $(BASE) -march=x86-64 -mtune=generic
 # code that only runs after the CPU check may use AVX2; never AVX-512
 V3      := $(BASE) -march=x86-64-v3 -mno-avx512f
-LDLIBS  := -lm -lpthread
 
-B := build
 # built for plain x86-64: entry point, CPU check, platform layer, scalar reference
-PLAIN_SRC := src/main.c src/cpu.c src/platform_linux.c src/kernels_scalar.c
+PLAIN_SRC := src/main.c src/cpu.c $(PLATFORM) src/kernels_scalar.c
 # everything else assumes AVX2 is present
 V3_SRC    := src/kernels_avx2.c src/json.c src/loader.c src/model.c src/tokenizer.c src/sampler.c \
              src/experts.c src/ngram.c src/decode.c
@@ -43,17 +66,29 @@ $(PLAIN_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
 $(V3_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
 	$(CC) $(V3) -c $< -o $@
 
-qwen4: $(PLAIN_OBJ) $(V3_OBJ)
+qwen4$(EXE): $(PLAIN_OBJ) $(V3_OBJ) $(RES_OBJ)
 	$(CC) $(EXTRA) -o $@ $^ $(LDLIBS)
 
-$(B)/test_kernels: tests/test_kernels.c $(LIB_OBJ)
+# the manifest: UTF-8 code page (UTF-8 argv and paths), Windows 10+, no elevation
+$(B)/windows_res.o: src/windows.rc src/windows.manifest | $(B)
+	$(WINDRES) -O coff $< -o $@
+
+$(B)/test_kernels$(EXE): tests/test_kernels.c $(LIB_OBJ) $(RES_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)
 
-$(B)/test_units: tests/test_units.c $(LIB_OBJ)
+$(B)/test_units$(EXE): tests/test_units.c $(LIB_OBJ) $(RES_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)
 
-$(B)/test_loader: tests/test_loader.c $(LIB_OBJ)
+$(B)/test_loader$(EXE): tests/test_loader.c $(LIB_OBJ) $(RES_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)
+
+# Windows build, cross-compiled; windows-test runs the tests (from WSL, Windows programs run directly)
+WIN_MAKE = $(MAKE) TARGET=windows B=build/win
+windows:
+	$(WIN_MAKE) qwen4.exe build/win/test_kernels.exe build/win/test_units.exe
+windows-test: windows
+	build/win/test_kernels.exe
+	build/win/test_units.exe
 
 # kernel tests, unit tests (no model needed), then the golden layers (skipped without the model)
 test: $(B)/test_kernels $(B)/test_units qwen4
@@ -94,7 +129,7 @@ PACKED ?= $(HOME)/packed
 clean:
 	rm -rf $(B) qwen4
 
-.PHONY: all test asan tsan check-full check-quick check-loader release clean
+.PHONY: all test asan tsan check-full check-quick check-loader release release-windows windows windows-test clean
 
 $(B)/test_blocks: tests/test_blocks.c $(LIB_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)
@@ -105,4 +140,11 @@ release: $(PLAIN_OBJ) $(V3_OBJ)
 	$(CC) -static -o dist/qwen4-linux-x64 $^ $(LDLIBS)
 	strip dist/qwen4-linux-x64
 	cp tools/repack.py tools/gguflib.py dist/
-	cd dist && sha256sum qwen4-linux-x64 repack.py gguflib.py > SHA256SUMS
+	cd dist && sha256sum $$(ls qwen4-linux-x64 qwen4-windows-x64.exe repack.py gguflib.py install.ps1 2>/dev/null) > SHA256SUMS
+
+# the Windows binary and installer for the same release (before or after `make release`: SHA256SUMS covers both)
+release-windows: windows
+	mkdir -p dist
+	x86_64-w64-mingw32-strip -o dist/qwen4-windows-x64.exe qwen4.exe
+	cp tools/repack.py tools/gguflib.py install.ps1 dist/
+	cd dist && sha256sum $$(ls qwen4-linux-x64 qwen4-windows-x64.exe repack.py gguflib.py install.ps1 2>/dev/null) > SHA256SUMS

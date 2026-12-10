@@ -3,6 +3,7 @@ build/
 *.bin
 *.gguf
 /qwen4
+/qwen4.exe
 /test_kernels
 __pycache__/
 packed/
