@@ -42,6 +42,30 @@ with the older ones.
   | perplexity | 6.4899 | 6.4642 | within 0.5% | +0.40% |
 
   The 40-chunk floor (floor_ub1.log) and the 8-chunk quick floor are committed in tests/ref_small/kld.
+- **Benchmarks** (bench/results.csv, 14:49-15:01, one series back to back, machine vastai-tr3955wx).
+  llama.cpp at the start, middle and end: prompt 111.5 / 114.6 / 111.6, generation 15.84 / 15.98 / 15.87
+  tok/s, so the box was steady. The rows say `a982028-dirty`, but the only change was results.csv itself,
+  which bench.sh appends to between rows; bench.sh now leaves results.csv out of the dirty check.
+
+  | setup | prompt | gen | hit | SSD MB/tok |
+  |---|---|---|---|---|
+  | in RAM, MTP / off | 78.9 / 84.0 | 21.98 / 16.80 | | |
+  | 16G, MTP / off | 60.5 / 63.4 | 19.61 / 14.63 | 91.5% / 93.3% | 45 / 42 |
+  | 8G, MTP / off | 61.3 / 64.1 | 15.85 / 12.27 | 74.0% / 82.5% | 138 / 110 |
+  | 8G @ 2 GB/s, MTP / off / off + prefetch | 25.8 / 26.7 / 26.7 | 9.92 / 10.00 / 9.99 | | 138 / 110 / 117 |
+  | 8G @ 1 GB/s, MTP / off / off + prefetch | 15.5 / 16.1 / 16.1 | 5.22 / 7.58 / 7.31 | | 138 / 110 / 117 |
+
+  - **MTP hit rates, each expert counted once:** 8G 74.0% (was reported as 81.5%), 16G 91.5% (was
+    94.0%). With MTP off nothing changes (82.5%, 93.3%), as expected: there were no repeats to overcount.
+  - **Slow disks, sleeping throttle:** at 2 GB/s MTP is neutral (-1%). At 1 GB/s MTP is 31% slower (the
+    spinning-throttle rows said 17%). The `--no-mtp` advice for ~1 GB/s disks stands, more strongly.
+    The tuner should pick 0 drafts there.
+  - Prefetch is still no gain: neutral at 2 GB/s, -4% at 1 GB/s, with 54% of prefetched experts used.
+    It stays off.
+  - vs llama.cpp in RAM: generation +6% (MTP off) and +38% (MTP on), prompt -25% (84.0 vs 112.5).
+  - README table replaced with these rows.
+- Not fixed: gcc warns that `snprintf` in main.c `dump_tap` (debug tensor dump names) may truncate to
+  64 bytes. Debug path only.
 
 ## Status (9 Dec, night)
 
@@ -83,9 +107,7 @@ Built and tested in WSL (Ubuntu 24.04, gcc 13): `make test` (with the new tests/
 - repack.py finds tensors by name in either split (same output for the real file: same 788 backbone
   tensors in the same order, checked on the real headers).
 
-Before these can be committed (CLAUDE.md): `make test` with the model, `make check-full` (the sampler, hit
-counting and throttle touch decoding) and 8G/16G bench rows; then re-measure the MTP hit rates and the
-slow-disk rows and correct the README table.
+Checked with the model on 10 Dec (plan step 3, above): make test, check-full, bench rows, README re-measured.
 
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1

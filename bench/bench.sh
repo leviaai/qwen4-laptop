@@ -23,7 +23,8 @@ THREADS=${THREADS:-$(lscpu -p=core,socket | grep -v "^#" | sort -u | wc -l)}   #
 MACHINE=${MACHINE:-$(hostname)}
 DISK=${DISK:-$(findmnt -no SOURCE -T "$PACKED" 2>/dev/null | head -1 | tr -d "\n" || echo unknown)}
 CPU=$(lscpu | sed -n 's/^Model name:\s*//p' | head -1)
-COMMIT=$(git rev-parse --short HEAD)$(git diff --quiet || echo -dirty)
+# results.csv itself is not "dirty": bench appends to it between rows
+COMMIT=$(git rev-parse --short HEAD)$(git diff --quiet -- . ":(exclude)bench/results.csv" || echo -dirty)
 OUT=bench/results.csv
 PIN=(); [ -n "${CPUSET:-}" ] && PIN=(taskset -c "$CPUSET")
 HDR="date,commit,machine,cpu,threads,ram_cap,io_limit,disk,engine,prompt_tps,gen_tps,ttft_s,peak_rss_gb,ssd_mb_per_tok,expert_hit,mtp_accept,sustained_tps,notes"

@@ -50,27 +50,35 @@ Hard disks and slow eMMC are not supported. `qwen4 doctor` measures your drive.
 
 ## Measured speed
 
-On the dev box (AMD EPYC 7282, 16 threads, NVMe), from [bench/results.csv](bench/results.csv):
+On a rented server (AMD Ryzen Threadripper PRO 3955WX, 16 threads, NVMe), from
+[bench/results.csv](bench/results.csv). All rows were measured back to back on 10 Dec. llama.cpp ran at the start,
+middle and end and stayed within 3% (prompt 111.5-114.6 tok/s, generation 15.8-16.0 tok/s).
+Each qwen4 row is one run.
 
 | Setup | Prompt tok/s | Generation tok/s | Expert cache hit | SSD MB/token |
 |---|---|---|---|---|
-| llama.cpp, whole model in RAM | 83.0 | 11.5 | – | – |
-| qwen4, whole model in RAM, `--no-mtp` | 62.0 | 12.8 | – | – |
-| qwen4, whole model in RAM, MTP (default) | 61.0 | 17.5 | – | – |
-| qwen4, `--ram-budget 16G`, MTP | 41.1 | 15.5 | 94.0% | 45 |
-| qwen4, `--ram-budget 8G`, MTP | 49.6 | 14.2 | 81.5% | 139 |
-| qwen4, `--ram-budget 8G`, `--no-mtp` | 50.9 | 10.7 | 82.3% | 112 |
-| qwen4, 8G, SSD capped at 2 GB/s, `--no-mtp` | 23.8 | 8.9 | 82.3% | 112 |
-| qwen4, 8G, SSD capped at 1 GB/s, `--no-mtp` | 14.9 | 6.9 | 82.3% | 112 |
+| llama.cpp, whole model in RAM (mean of 3) | 112.5 | 15.9 | – | – |
+| qwen4, whole model in RAM, `--no-mtp` | 84.0 | 16.8 | – | – |
+| qwen4, whole model in RAM, MTP (default) | 78.9 | 22.0 | – | – |
+| qwen4, `--ram-budget 16G`, MTP | 60.5 | 19.6 | 91.5% | 45 |
+| qwen4, `--ram-budget 16G`, `--no-mtp` | 63.4 | 14.6 | 93.3% | 42 |
+| qwen4, `--ram-budget 8G`, MTP | 61.3 | 15.9 | 74.0% | 138 |
+| qwen4, `--ram-budget 8G`, `--no-mtp` | 64.1 | 12.3 | 82.5% | 110 |
+| qwen4, 8G, SSD capped at 2 GB/s, MTP | 25.8 | 9.9 | 74.0% | 138 |
+| qwen4, 8G, SSD capped at 2 GB/s, `--no-mtp` | 26.7 | 10.0 | 82.5% | 110 |
+| qwen4, 8G, SSD capped at 1 GB/s, MTP | 15.5 | 5.2 | 74.0% | 138 |
+| qwen4, 8G, SSD capped at 1 GB/s, `--no-mtp` | 16.1 | 7.6 | 82.5% | 110 |
 
-The first three rows were measured back to back; the shared server's speed varies by up to 30%
-over an hour, so rows taken at different times are only roughly comparable.
-
-These are server numbers. A server has much more memory bandwidth than a laptop.
+These are server numbers. A server has much more memory bandwidth than a laptop, and this server's disk
+read 5.2 GB/s in `fio`, faster than the drive is rated for. The host may cache reads, so the uncapped 8G and 16G
+rows may be optimistic. The capped rows are not affected.
 Measurements on real 8 GB and 16 GB laptops are still to come.
-- Generation is faster than llama.cpp: +11% without MTP, +50% with it.
+- Generation is faster than llama.cpp: +6% without MTP, +38% with it.
 - Prompt processing is about 25% slower than llama.cpp; a faster prompt path is planned.
-- On a slow disk (about 1 GB/s or less) MTP reads more experts than it saves: use `--no-mtp`.
+- MTP drafts that are rejected still pull in their experts: the cache hit rate falls (82.5% -> 74.0% at 8G) and
+  the SSD reads 25% more per token. That costs nothing at 2 GB/s, but on a slow disk (about 1 GB/s or less)
+  MTP is 31% slower: use `--no-mtp`.
+- Earlier versions of this table overstated the hit rate with MTP (81.5% at 8G). Each expert is now counted once.
 
 ## Correctness
 
@@ -78,10 +86,10 @@ The engine is checked against llama.cpp running the same GGUF.
 - Every layer matches llama.cpp on llama.cpp's own inputs: cosine ≥ 0.99999, with the same top-8 experts.
 - On 6,601 tokens across 22 prompts, the engine and llama.cpp predict the same next token about as often as
   llama.cpp agrees with its own repacked copy.
-- Perplexity on wikitext-2 is within 0.3% of llama.cpp's.
+- Perplexity on wikitext-2 is within 0.4% of llama.cpp's (limit 0.5%).
 - KL divergence on wikitext-2 is within the pass limits (at most 1.10× the noise floor). The floor is llama.cpp's
-  own one-token-at-a-time run, which is how both it and the engine generate. On 8 chunks the engine is at 1.08× the
-  floor's mean and 0.97× its 99th percentile, and picks the same top token 0.24 points less often.
+  own one-token-at-a-time run, which is how both it and the engine generate. On 40 chunks the engine is at 1.03× the
+  floor's mean and 1.06× its 99th percentile, and picks the same top token 0.21 points more often.
 
 Details are in [docs/PROGRESS.md](docs/PROGRESS.md).
 
