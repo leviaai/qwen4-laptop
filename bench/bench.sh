@@ -6,7 +6,9 @@
 #
 #   RAM_CAPS: e.g. 8G 16G (engine only; "none" = no budget). Default: 8G 16G.
 #   env: PACKED (~/packed), GGUF (llama.cpp model), THREADS (physical cores), IO_LIMIT (e.g. 500M),
-#        MACHINE (label, default hostname), DISK (label), CPUSET (e.g. 0-3, uses taskset),
+#        MACHINE (label, default hostname), DISK (label), CPUSET (e.g. 0-3, uses taskset; on Windows a
+#        hex affinity mask, e.g. F = the first 4 logical CPUs, set through PowerShell),
+#        QWEN4 (engine binary, default ./qwen4, built first; e.g. ./qwen4.exe from Git Bash on Windows),
 #        ENGINE_ARGS (extra qwen4 flags, e.g. --mtp), NOTE (free text for the notes column),
 #        WARM=1 (allow the warm start; by default runs are cold: --no-warm)
 #
@@ -19,21 +21,33 @@ CAPS=("$@"); [ ${#CAPS[@]} -gt 0 ] || CAPS=(8G 16G)
 PACKED=${PACKED:-$HOME/packed}
 GGUF=${GGUF:-$HOME/models/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}
 LLAMA=${LLAMA:-$HOME/llama.cpp/build/bin}
-THREADS=${THREADS:-$(lscpu -p=core,socket | grep -v "^#" | sort -u | wc -l)}   # physical cores, like the engine
+QWEN4=${QWEN4:-./qwen4}
+WIN=0; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WIN=1 ;; esac
+if command -v lscpu >/dev/null; then
+  THREADS=${THREADS:-$(lscpu -p=core,socket | grep -v "^#" | sort -u | wc -l)}   # physical cores, like the engine
+  CPU=$(lscpu | sed -n 's/^Model name:\s*//p' | head -1)
+else   # Git Bash: no lscpu; give THREADS (physical cores) yourself
+  THREADS=${THREADS:?set THREADS to the number of physical cores}
+  CPU=$(sed -n 's/^model name\s*:\s*//p' /proc/cpuinfo | head -1)
+fi
 MACHINE=${MACHINE:-$(hostname)}
 DISK=${DISK:-$(findmnt -no SOURCE -T "$PACKED" 2>/dev/null | head -1 | tr -d "\n" || echo unknown)}
-CPU=$(lscpu | sed -n 's/^Model name:\s*//p' | head -1)
 # results.csv itself is not "dirty": bench appends to it between rows
 COMMIT=$(git rev-parse --short HEAD)$(git diff --quiet -- . ":(exclude)bench/results.csv" || echo -dirty)
 OUT=bench/results.csv
-PIN=(); [ -n "${CPUSET:-}" ] && PIN=(taskset -c "$CPUSET")
+PIN=()
+if [ -n "${CPUSET:-}" ]; then
+  if [ "$WIN" = 1 ]; then   # start, then set the process's affinity: its worker threads start later
+    PIN=(powershell -NoProfile -Command '$m=[Convert]::ToInt64($args[0],16); $q=$args[2..($args.Count-1)] | % { if ($_ -match "\s") { "`"$_`"" } else { $_ } }; $p=Start-Process -FilePath $args[1] -ArgumentList $q -NoNewWindow -PassThru; $p.ProcessorAffinity=[IntPtr]$m; $p.WaitForExit(); exit $p.ExitCode' "$CPUSET")
+  else PIN=(taskset -c "$CPUSET"); fi
+fi
 HDR="date,commit,machine,cpu,threads,ram_cap,io_limit,disk,engine,prompt_tps,gen_tps,ttft_s,peak_rss_gb,ssd_mb_per_tok,expert_hit,mtp_accept,sustained_tps,notes"
 [ -f "$OUT" ] || echo "$HDR" > "$OUT"
 
 row() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ),$COMMIT,$MACHINE,\"$CPU\",$THREADS,$1,${IO_LIMIT:-none},\"$DISK\",$2" | tee -a "$OUT"; }
 
 if [ "$WHAT" = engine ] || [ "$WHAT" = both ]; then
-  make -s qwen4
+  [ "$QWEN4" = ./qwen4 ] && make -s qwen4
   for cap in "${CAPS[@]}"; do
     args=(-m "$PACKED" -t "$THREADS")
     [ "$cap" != none ] && args+=(--ram-budget "$cap")
@@ -42,7 +56,7 @@ if [ "$WHAT" = engine ] || [ "$WHAT" = both ]; then
     args+=(--no-tune)   # rows measure the settings given here, not what tune.json picked
     # shellcheck disable=SC2206
     [ -n "${ENGINE_ARGS:-}" ] && args+=($ENGINE_ARGS)
-    r=$("${PIN[@]}" ./qwen4 bench "${args[@]}" | tail -1)
+    r=$("${PIN[@]}" "$QWEN4" bench "${args[@]}" | tail -1)
     get() { echo "$r" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
     mtp=$(get mtp_accept); [ "$mtp" = 0.000 ] && mtp=
     notes="${ENGINE_ARGS:-}${mtp:+ tok/pass=$(get tok_per_pass)}"
