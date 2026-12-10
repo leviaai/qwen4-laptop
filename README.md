@@ -79,8 +79,10 @@ The engine is checked against llama.cpp running the same GGUF.
 - On 6,601 tokens across 22 prompts, the engine and llama.cpp predict the same next token about as often as
   llama.cpp agrees with its own repacked copy.
 - Perplexity on wikitext-2 is within 0.3% of llama.cpp's.
+- KL divergence on wikitext-2 is within the pass limits (at most 1.10× the noise floor). The floor is llama.cpp's
+  own one-token-at-a-time run, which is how both it and the engine generate. On 8 chunks the engine is at 1.08× the
+  floor's mean and 0.97× its 99th percentile, and picks the same top token 0.24 points less often.
 
-KL divergence is still about 1.4× llama.cpp's noise floor, and this is being worked on.
 Details are in [docs/PROGRESS.md](docs/PROGRESS.md).
 
 ## Build from source
