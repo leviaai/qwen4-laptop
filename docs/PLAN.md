@@ -6,9 +6,9 @@ docs/PROGRESS.md as usual.
 
 **Where things stand.** M0-M7 are done and `v0.9-linux` is released. The branch `review-fixes` holds the
 fixes from the 10 Dec review. They pass every test that runs without the model, on GitHub Actions too, but
-have not yet been checked with the model. Still missing for v1:
-- Windows: `platform_win.c`, `install.ps1` and Windows CI.
-- The self-tuner.
+have not yet been checked with the model. Steps 1-2 (the Windows port and the self-tuner) are done on
+`windows-port`, without the model. Still missing for v1:
+- Checking all of it with the model: step 3 on Linux, step 5 on Windows.
 - The M8 speed work.
 - Any measurement on a real laptop.
 
@@ -90,42 +90,72 @@ options still override `tune.json`.
 
 ## Step 3. Rented Linux box: reference files and `review-fixes` (about half a day)
 
-Runs alongside steps 1-2: the box's slow jobs (downloads, builds, repack, `base.kld`, the checks) run in the
-background while the Windows work goes on. The box is driven over SSH from the laptop's Claude Code session,
-so nothing is lost when it is deleted.
+A Claude Code session on the box does this step, working on `review-fixes`. The laptop's session stays on
+`windows-port`. Push at least daily: whatever is only on the box is lost when it is destroyed.
 
-**What to rent:** x86 with AVX2 and 16+ cores (no GPU needed), 64 GB RAM so llama.cpp holds the whole model and
-the 16G rows fit, and 200 GB or more of *local* NVMe that reads at 2 GB/s or more in the spec's `fio` check.
-Network disks make the speed rows meaningless.
+**What to rent:**
+- **CPU:** x86 with AVX2 + FMA, 16+ cores. The old dev box was an AMD EPYC 7282.
+- **RAM:** 64 GB, so llama.cpp holds the whole model and the 16G rows fit.
+- **Disk:** 250 GB or more of local NVMe that reads at 2 GB/s or more in the spec's `fio` check. Network disks
+  make the speed rows meaningless.
+- **GPU:** not needed. Any GPU the offer comes with goes unused.
 
-**Set up:**
-1. Set `git config user.name` and `user.email`, copy CLAUDE.md by hand, and clone the repo.
-2. Build llama.cpp at commit 279ba5e (tests/ref_small/llama_commit.txt).
-3. Download the GGUF from the pinned commit, check it against tests/ref_small/model_sha256.txt, and repack it.
+**vast.ai works**: the old dev box was one, and `--ram-budget` and `--io-limit` exist because its containers
+cannot cap memory or disk speed themselves. On vast.ai:
+- **Offer filters:**
+  - CPU RAM >= 64 GB and CPU cores >= 16
+  - disk space >= 250 GB, disk bandwidth >= 2000 MB/s
+  - download >= 500 Mbps (36 GB to fetch), reliability >= 98%
+- **Hosts split cores and RAM between renters:** on a multi-GPU host you get your share. Check that the
+  offer's RAM and cores are what you get.
+- **Image:** a plain Ubuntu 22.04 or 24.04 image with SSH access. Add your SSH public key in Account first.
+- **Disk size:** set it when renting. It cannot grow later.
+
+**Set up** (about 30 minutes; the downloads and builds then run on their own):
+1. **Check the box** with the spec's Step 1 commands (CPU flags, `df -h`, `fio`). If `fio` is far below
+   2 GB/s, destroy the box and rent another before spending time on it.
+2. **A normal user:** vast.ai logs you in as root, and Claude Code's unattended mode refuses to run as root.
+   Run `adduser dev`, give it sudo, and work as `dev`. Also install `tmux`, `git`, `build-essential`,
+   `cmake` and `python3`, and run `export HF_HOME=$HOME/.cache/hf`.
+3. **GitHub:**
+   - **Token:** on github.com as **leviaai**, make a fine-grained personal access token for
+     `leviaai/qwen4-laptop` only. It needs "Contents: read and write", which also covers releases.
+   - **On the box:** clone with that token, and set `git config user.name leviaai` and the leviaai email.
+   - **Never log in as the other account on the box.**
+   - **When the box is gone:** delete the token.
+4. **CLAUDE.md:** copy it from the laptop with `scp`. It is not in the repo.
+5. **Claude Code:** install it on the box, log in, and run it inside `tmux` so it survives SSH drops. First
+   prompt: *"Read CLAUDE.md, docs/PROGRESS.md, and docs/PLAN.md from branch windows-port (`git show
+   origin/windows-port:docs/PLAN.md`). Do plan step 3 on branch review-fixes, in order, and push after each
+   finished part. Ask me before merging into main or releasing."*
+6. **llama.cpp:** build it at commit 279ba5e (tests/ref_small/llama_commit.txt).
+7. **The model:** download the GGUF from the pinned commit, check it against tests/ref_small/model_sha256.txt,
+   and repack it.
 
 **Reference files** (the full ones were on the deleted vast.ai box; the repo keeps only the small ones):
-4. **`base.kld`** (5 GB): `llama-perplexity --kl-divergence-base` on wikitext-2, 40 chunks
+8. **`base.kld`** (5 GB): `llama-perplexity --kl-divergence-base` on wikitext-2, 40 chunks
    (command in docs/PROGRESS.md).
-5. **The full single-token floor:** `floor_ub1.log` for 40 chunks, which the repo lacks. Commit it to
+9. **The full single-token floor:** `floor_ub1.log` for 40 chunks, which the repo lacks. Commit it to
    tests/ref_small/kld/; it is a small text file.
-6. **The full reference dumps** for all 20 prompts (`tools/dump_reference.sh`, several GB), for the 40-layer
-   block check in `make test`.
+10. **The full reference dumps** for all 20 prompts (`tools/dump_reference.sh`, several GB), for the 40-layer
+    block check in `make test`.
 
 **Finish `review-fixes`:**
-7. **`make test`** with the model and the full dumps: every block of all 40 layers, and the tokenizer on all
-   20 prompts.
-8. **`make check-full`.**
-9. **Benchmark rows** in bench/results.csv at `--ram-budget 8G` and `16G`, with llama.cpp in the same window.
-10. **Measure again** what the review found overstated, all back to back on this box, and correct the README
+11. **`make test`** with the model and the full dumps: every block of all 40 layers, and the tokenizer on all
+    20 prompts.
+12. **`make check-full`.**
+13. **Benchmark rows** in bench/results.csv at `--ram-budget 8G` and `16G`, with llama.cpp in the same window.
+14. **Measure again** what the review found overstated, all back to back on this box, and correct the README
     table:
     - The MTP hit rates, with each expert now counted once.
     - The slow-disk rows, with the sleeping throttle, at `--io-limit 2G` and `1G`.
     - Re-check the "use `--no-mtp` on slow disks" advice against the new rows.
 
     The old rows came from a box that no longer exists, so they cannot be mixed with new ones.
-11. **Merge** `review-fixes` into `main`. Release `v0.9.1-linux`, built from a clean `git archive`
+15. **Merge** `review-fixes` into `main`. Release `v0.9.1-linux`, built from a clean `git archive`
     (`make release`), and point `install.sh` at it.
-12. Copy `base.kld` and the dumps to the laptop's USB drive, then destroy the box.
+16. **Before destroying the box:** copy `base.kld` and the dumps to the laptop's USB drive with `scp`, check
+    everything is pushed, destroy the box (stopping it still costs money), and delete the GitHub token.
 
 **Exit:** check-full passes; the 8G and 16G rows are recorded; the README numbers are measured; `main` is
 updated; the laptop's USB drive holds `base.kld` and the dumps.
