@@ -46,7 +46,7 @@ die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 # ------------------------------------------------------------------ 1. machine checks
 say "Checking this machine"
-[ "$(uname -s)" = Linux ] || die "this installer is for Linux; Windows support comes in v1"
+[ "$(uname -s)" = Linux ] || die "this installer is for Linux; on Windows use install.ps1 (see the README)"
 [ "$(uname -m)" = x86_64 ] || die "qwen4 needs an x86-64 CPU (found $(uname -m))"
 flags=$(grep -m1 '^flags' /proc/cpuinfo || true)
 for f in avx2 fma f16c; do

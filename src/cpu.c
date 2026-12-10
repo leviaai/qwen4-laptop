@@ -40,5 +40,8 @@ void qw_cpu_brand(char *buf, size_t n) {
     s[48] = 0;
     const char *p = s;
     while (*p == ' ') p++;
-    snprintf(buf, n, "%s", *p ? p : "unknown");
+    size_t len = strlen(p);
+    while (len && p[len - 1] == ' ') len--;   // the name is padded with spaces
+    if (len) snprintf(buf, n, "%.*s", (int) len, p);
+    else snprintf(buf, n, "unknown");
 }

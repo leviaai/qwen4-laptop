@@ -19,6 +19,7 @@ F32 = 0
 ARCH = "qwen4exp"
 N_LAYER, N_EXP, ROWS, COLS = 2, 4, 3, 8      # expert tensors: [COLS, ROWS, N_EXP] F32
 NG_DIM, NG_ROWS = 18, 300                     # 72-byte rows, like the real IQ4_NL rows
+TEMPLATE = "{%- for m in messages %}\n<|im_start|>{{ m.role }}\n{%- endfor %}\n# Grüße, 你好\n"
 
 
 def gguf_bytes(kv, tensors, align=32):
@@ -70,7 +71,7 @@ def kv():
     return [("general.architecture", 8, ARCH), ("general.name", 8, "tiny"),
             (f"{ARCH}.block_count", 4, N_LAYER), (f"{ARCH}.expert_count", 4, N_EXP),
             ("tokenizer.ggml.tokens", 9, ["a", "b", "<|im_end|>"]), ("tokenizer.ggml.eos_token_id", 4, 2),
-            ("tokenizer.ggml.merges", 9, ["a b"])]
+            ("tokenizer.ggml.merges", 9, ["a b"]), ("tokenizer.chat_template", 8, TEMPLATE)]
 
 
 def repack(d, split1, split2, tensors):
@@ -82,8 +83,9 @@ def repack(d, split1, split2, tensors):
     r = subprocess.run([sys.executable, os.path.join(HERE, "repack.py"), p1, p2, out], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(f"repack failed:\n{r.stdout}\n{r.stderr}")
-    files = {fn: open(os.path.join(out, fn), "rb").read() for fn in ("backbone.bin", "experts.bin", "ngram.bin", "tokenizer.bin")}
-    return files, json.load(open(os.path.join(out, "manifest.json")))
+    files = {fn: open(os.path.join(out, fn), "rb").read()
+             for fn in ("backbone.bin", "experts.bin", "ngram.bin", "tokenizer.bin", "chat_template.jinja")}
+    return files, json.load(open(os.path.join(out, "manifest.json"), encoding="utf-8"))
 
 
 def main():
@@ -99,6 +101,8 @@ def main():
         a, ma = repack(d1, *real, tensors)
         b, mb = repack(d2, *shuffled, tensors)
         for fn in a:
+            if fn == "chat_template.jinja":
+                continue
             if fn == "backbone.bin":
                 # same tensors; their order follows the file layout, so compare per tensor
                 ta = {t["name"]: a[fn][t["offset"]:t["offset"] + t["size"]] for t in ma["tensors"]}
@@ -121,6 +125,10 @@ def main():
                     bad += want != got
         print(f"  expert blobs hold gate | up | down of the right expert: {'ok' if not bad else f'FAIL ({bad})'}")
         fails += bad != 0
+        # the template is written byte for byte as UTF-8 with LF line ends, also on Windows
+        ok = a["chat_template.jinja"] == TEMPLATE.encode("utf-8")
+        print(f"  chat template is the GGUF's, UTF-8 with LF line ends: {'ok' if ok else 'FAIL'}")
+        fails += not ok
         if ma["experts"] != mb["experts"] or ma["ngram"] != mb["ngram"]:
             print("  manifest expert / n-gram layout differs between layouts: FAIL")
             fails += 1

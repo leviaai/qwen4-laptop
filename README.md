@@ -4,14 +4,24 @@ A single-purpose C engine that runs **Qwen4-35B-A3B** on an ordinary x86 Linux m
 and an SSD. Only the 3 GB backbone has to stay in RAM. The experts (21 GB) and the n-gram table (12 GB) are read from the SSD as each token
 needs them, through a RAM cache sized to the machine.
 
-**Status: v0.9, Linux only, a preview.** Windows, the self-tuner and kernel tuning (including faster prompt processing) come in v1.
-See [docs/PROGRESS.md](docs/PROGRESS.md) for what is done, how it is checked and the open problems.
+**Status: v0.9, a preview.** Linux is released. The Windows build passes its tests but has not yet been checked with
+the model; it ships with v1, together with the self-tuner and kernel tuning (including faster prompt processing).
+See [docs/PROGRESS.md](docs/PROGRESS.md) for what is done, how it is checked and the open problems, and
+[docs/PLAN.md](docs/PLAN.md) for the steps to v1.
 
 ## Install
 
+Linux:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/leviaai/qwen4-laptop/main/install.sh | bash
 ```
+
+Windows 10 (1903 or newer) or 11, in PowerShell, from v1:
+```powershell
+irm https://raw.githubusercontent.com/leviaai/qwen4-laptop/main/install.ps1 | iex
+```
+On Windows the download can go to another drive, such as a USB disk (`$env:QWEN4_DOWNLOAD = "D:\qwen4-download"`
+before running it): only the 35 GB model has to be on the SSD. Repacking needs Python 3 (`winget install Python.Python.3.12`).
 
 The installer:
 1. checks the CPU (AVX2 + FMA), RAM (8 GB minimum), free disk and that the drive is an SSD;
@@ -21,7 +31,7 @@ The installer:
    afterwards, leaving 35 GB;
 4. runs `qwen4 doctor` and prints the command to start.
 
-Everything goes in `~/.qwen4` (set `QWEN4_HOME` to use another drive).
+Everything goes in `~/.qwen4` on Linux and `%LOCALAPPDATA%\qwen4` on Windows (set `QWEN4_HOME` to use another drive).
 
 ## Use
 
@@ -44,7 +54,7 @@ Run `qwen4 --help` for the rest.
 | CPU | x86-64 with AVX2 + FMA (Intel Haswell 2013+, AMD Zen 2017+) | 4+ cores |
 | RAM | 8 GB | 16 GB+ |
 | Disk | SSD, ~75 GB free during install, 35 GB after | NVMe |
-| OS | Linux x86-64 (any distro: the binary is static) | |
+| OS | Linux x86-64 (any distro: the binary is static); Windows 10 1903+ or 11 (from v1) | |
 
 Hard disks and slow eMMC are not supported. `qwen4 doctor` measures your drive.
 
@@ -100,6 +110,7 @@ make            # ./qwen4 (gcc or clang, C11, no dependencies)
 make test       # kernel and unit tests; with the model also the tokenizer and golden layers
 make asan       # the model-free tests under AddressSanitizer + UBSan (make tsan: ThreadSanitizer)
 make release    # dist/qwen4-linux-x64, fully static
+make windows    # qwen4.exe and its tests, cross-compiled with MinGW-w64 (apt install mingw-w64); make windows-test runs them
 python3 tools/repack.py SPLIT1.gguf SPLIT2.gguf ~/.qwen4/model
 ```
 

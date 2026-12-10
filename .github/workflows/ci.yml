@@ -53,6 +53,7 @@ jobs:
     needs: windows-build
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: windows-exe
@@ -68,3 +69,12 @@ jobs:
           ./qwen4.exe doctor   # no model here: exits 1 after printing the machine report
           if ($LASTEXITCODE -gt 1) { exit 1 }
           exit 0
+      - name: Repack on tiny GGUF files (Windows Python)
+        run: python tools/test_repack.py
+      - name: Installer syntax (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $errs = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errs)
+          $errs | ForEach-Object { Write-Host "$($_.Extent.StartLineNumber): $($_.Message)" }
+          if ($errs.Count) { exit 1 }

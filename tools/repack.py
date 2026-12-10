@@ -197,7 +197,8 @@ def main():
         f.close()
 
     write_tokenizer(g1, os.path.join(out, "tokenizer.bin"))
-    with open(os.path.join(out, "chat_template.jinja"), "w") as f:
+    # UTF-8 with LF line ends on every OS (Windows text mode would write CRLF in the local code page)
+    with open(os.path.join(out, "chat_template.jinja"), "w", encoding="utf-8", newline="\n") as f:
         f.write(g1.kv.get("tokenizer.chat_template", ""))
 
     if do_hash:
@@ -209,7 +210,7 @@ def main():
         for fn in ("backbone.bin", "experts.bin", "ngram.bin", "tokenizer.bin"):
             manifest["files"][fn] = {"size": os.path.getsize(os.path.join(out, fn))}
 
-    with open(os.path.join(out, "manifest.json"), "w") as f:
+    with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(manifest, f, indent=1)
     print(f"done in {time.time() - t0:.0f}s")
 
