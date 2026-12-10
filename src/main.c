@@ -271,7 +271,7 @@ static double tune_run(engine *e, qw_sampler *smp, const int32_t *toks, int n, i
 // drift) favours neither: it is turned on only when it wins every pair and is clearly faster overall.
 static void tune_generation(engine *e, const opts *o, const char *dir, size_t budget, int streaming) {
     g_tune_gen = 0;
-    fprintf(stderr, "qwen4: measuring generation with this disk and RAM budget (once; a minute or two)\n");
+    fprintf(stderr, "qwen4: measuring generation with this disk and RAM budget (once; a few minutes)\n");
     const int cap = (int) strlen(qw_bench_prompt) + 16;
     int32_t *toks = malloc(sizeof(int32_t) * (size_t) cap);
     const int n = qw_tokenize(e->tok, qw_bench_prompt, 0, toks, cap);
@@ -383,6 +383,13 @@ static void engine_open(engine *e, const opts *o) {
     // an explicit budget limits the loading too; an automatic one is applied once the fixed part is known
     // (below), since it may have to grow to what the engine needs
     if (budget && !auto_b) qw_set_ram_budget(budget);
+    // A budget well above the free RAM makes the OS page part of the expert cache out, and a paged-out
+    // expert costs more than a fresh SSD read (16G on a 15.6 GB laptop with 6.5 GB free: 0.43 tok/s,
+    // 8G: ~2.6). Allowed (the user may be about to close programs), but said.
+    if (budget && !auto_b && avail0 && budget > avail0 + (1ull << 30))
+        fprintf(stderr, "qwen4: warning: --ram-budget %.1f GB is more than the %.1f GB of RAM free: the system may page "
+                        "part of the expert cache out, which is slower than reading experts from the SSD; a budget "
+                        "within the free RAM is faster (or leave --ram-budget out)\n", budget / 1e9, avail0 / 1e9);
     if (qw_model_load(&e->m, dir)) exit(1);
     const int nth = o->threads > 0 ? o->threads : qw_cpu_physical_count();
     if (nth > qw_cpu_physical_count())

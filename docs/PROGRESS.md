@@ -203,6 +203,45 @@ Laptop: Intel Core i5-1335U (2 P + 8 E cores, AVX-VNNI), 16.8 GB RAM, internal N
   The Windows build (MinGW, same kernels) lands where the Linux one does; the small differences are
   the thread count (8 vs 16 changes the order of float sums).
 
+### Step 5 speed on the laptop (10 Dec, bench/results.csv, machine laptop-i5-1335U)
+On the charger, desktop and browser open (5.8-9.8 GB free), Defender on, internal NVMe (doctor 1.2-1.3
+GB/s), qwen4.exe built from 721788d (the 8abbd16-dirty row: an uncommitted main.c edit that was not in
+the binary). Cold runs (--no-warm, --no-tune), bench prompt (494 tokens) + 256 greedy tokens.
+
+| setup (8G unless said) | prompt tok/s | gen tok/s | hit | SSD MB/tok |
+|---|---|---|---|---|
+| automatic budget (~4.5 GB) | 13.4 | 2.26 | 21.9% | 429 |
+| 8 threads, MTP 3 (defaults), 3 runs at different times | 8.3-9.9 | 1.80-2.91 | 74.7% | 140 |
+| threads 2 / 4 / 6 / 10 | 9.1 / 9.6 / 10.1 / 13.2 | 2.61 / 2.67 / 2.06 / 3.66 | 74.7% | 140 |
+| 2 threads on the 2 P cores only (affinity) | 5.8 | 1.85 | 74.7% | 140 |
+| MTP off / 1 / 2 drafts | 13.2 / 12.7 / 9.0 | 2.55 / 1.53 / 1.89 | 82.6-75.5% | 110-137 |
+| prefetch on, off (3 alternating pairs) | | on 2.10, 2.35, 3.46; off 1.80, 2.62, 3.57 | | 143 vs 140 |
+| warm start (last run's hot experts preloaded) | 10.9 | 3.12 | 80.1% | 110 |
+| sustained, 1200 tokens (`run`, essay prompt) | | 2.93 over 420 s | 79.3% | 126 |
+| 16G on this 15.6 GB machine | 13.5 | **0.43** | 91.8% | 45 |
+
+- **Noise is large.** The same setting gave 1.80 to 3.57 tok/s within an hour, and speeds rose over the
+  series (background work, perhaps Defender scanning the model, early on). Only alternating pairs say
+  anything; single rows here do not rank settings that are within ~40% of each other.
+- **This laptop is compute or memory-bound at 8G, not SSD-bound.** At 8G it reads 140 MB/token at ~2.6
+  tok/s = 0.36 GB/s, a third of what the SSD gives; the ~4.5 GB automatic budget reads 429 MB/token at
+  2.26 tok/s = 0.97 GB/s (SSD-bound) and is barely slower. Thread count barely matters (2 to 10 threads:
+  2.1-3.7, inside the noise), and prompt processing is 9-13 tok/s (TTFT ~40-60 s for a 494-token
+  prompt). The kernels (M8: AVX-VNNI, which this CPU has; P/E-core placement) are the lever here, not
+  the cache.
+- **MTP gains little here** (off 2.55, K=3 1.80-2.91): on a slow CPU the verify pass costs nearly what it
+  saves. The tuner picked K=3 at 8G and K=0 at the automatic budget.
+- **Prefetch: no gain** (on wins 1 of 3 pairs); the tuner also left it off at both budgets.
+- **Sustained:** 2.93 tok/s over 7 minutes on the charger: no sign of thermal throttling.
+- **A budget above the free RAM is a trap:** 16G with 6.5 GB free paged the engine's own expert cache
+  out (peak RSS 10.45 GB of 16) and ran at 0.43 tok/s. The engine now warns when --ram-budget is more
+  than 1 GB over the free RAM.
+- **The tuner takes 8-9 minutes here** (496 s at 8G, 547 s automatic): 15 runs of 48 prompt + 32
+  generated tokens at ~2-3 tok/s. README and the message said "a minute or two"; now "a few minutes".
+  Its per-setting numbers are as noisy as the rows above (MTP 3: 3.77, MTP 0-2: 1.6-1.8 in one pass).
+- Not measured yet: battery, a Defender exclusion, the model on the USB drive, an 8 GB machine
+  (msconfig), and llama.cpp on this laptop (needs a Windows llama.cpp build and the GGUF on C:).
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;
