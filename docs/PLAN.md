@@ -172,6 +172,10 @@ The MinGW-w64 cross-compiler in WSL is already installed (10 Dec).
 
 ## Step 5. Windows on the laptop: correctness, then speed
 
+**Status (10 Dec):** items 1, 2 and 4 done; 3 done except battery, a Defender exclusion and the USB drive
+(deferred by the owner); 5 not started; 6 done (the tuner measures only threads and MTP 3 against off,
+in 60 s here). Engine at 8G: 5.6 tok/s against llama.cpp's 3.2-3.5 with no limit; details in PROGRESS.md.
+
 Rebase `windows-port` on the new `main` first.
 1. **Install for real** with `install.ps1`: the download goes to the USB drive and the model to C:. Also test
    stopping it with Ctrl-C and resuming, and a disk that fills up partway.
@@ -199,6 +203,11 @@ Rebase `windows-port` on the new `main` first.
 llama.cpp. The tuner picks the measured best settings.
 
 ## Step 6. M8 speed work, guided by step 5
+
+**Status (10 Dec):** started. Done: vector sigmoid (MinGW expf was 14 ms/token), expert slots sized per
+blob size. The laptop profile at 8G is now SSD wait ~80-90 ms, backbone ~70 ms, expert math ~28 ms per
+token, and ~32 s to the first token of a 494-token prompt. The SSD is at its 1.38 GB/s ceiling during
+waits; prefetch and more I/O threads do not help.
 
 Do only what the laptop numbers show is needed for the v1 bar, which is faster than llama.cpp at 16 GB and on
 an 8 GB machine. Likely candidates:

@@ -240,7 +240,56 @@ the binary). Cold runs (--no-warm, --no-tune), bench prompt (494 tokens) + 256 g
   generated tokens at ~2-3 tok/s. README and the message said "a minute or two"; now "a few minutes".
   Its per-setting numbers are as noisy as the rows above (MTP 3: 3.77, MTP 0-2: 1.6-1.8 in one pass).
 - Not measured yet: battery, a Defender exclusion, the model on the USB drive, an 8 GB machine
-  (msconfig), and llama.cpp on this laptop (needs a Windows llama.cpp build and the GGUF on C:).
+  (msconfig). llama.cpp on this laptop: see the next section.
+
+### Step 5: llama.cpp on the laptop and the first speed work (10 Dec, laptop-i5-1335U)
+
+**llama.cpp on the same laptop** (commit 279ba5e94, built for Windows with MinGW in WSL: llama-bench and
+llama-perplexity, -mavx2 -mavxvnni; GGUF on the internal SSD, packed model's ngram.bin moved to the USB
+drive for room; `llama-bench -p 512 -n 256`, mmap, no RAM limit, ~9 GB free):
+
+| threads | prompt tok/s | gen tok/s |
+|---|---|---|
+| 8 | 6.57 | 3.20 |
+| 10 | 4.80 | 3.47 |
+
+llama.cpp memory-maps the whole 36 GB GGUF and lets the page cache decide what stays: with ~9 GB free it
+reads experts through 4 KB page faults. That is the 16 GB laptop baseline the v1 goal names.
+
+**Where the engine's time went** (`qwen4 run -v`, 8G, MTP 3, per emitted token): SSD wait ~80-90 ms,
+backbone ~70 ms (Q8_0, 2.4 GB, memory-bound at ~25 GB/s, shared by the 2.3 tokens of each MTP pass),
+expert math ~28 ms, and **14 ms in the hyper-connection gate**: MinGW's libm `expf` costs ~50 ns, and the
+gate called it per element. Fixes:
+- **Vector sigmoid** (`qw_k.sigmoid`, scalar twin and a bit-exact test): hc gate 14 ms -> 0.4 ms; also used
+  for the DeltaNet and attention output gates. Profile 4.07 -> 4.74 tok/s.
+- **One slot size per blob size** in the expert cache: the MTP head's experts are bigger than the others,
+  and every slot was sized for the biggest. Slots are now grouped by blob size (same slots per layer), which
+  fits more experts in the same budget. Profile 4.74 -> 4.89 tok/s.
+
+**Rows after both changes** (d5a9e60, back to back, 9.1-9.8 GB free, on the charger):
+
+| setup | prompt tok/s | gen tok/s | hit | SSD MB/tok |
+|---|---|---|---|---|
+| 8G, MTP 3 (two runs) | 15.84 / 15.35 | **5.58 / 5.57** | 78.1% | 116 |
+| 8G, MTP off | 15.51 | 5.22 | 85.2% | 93 |
+| automatic budget (7.7 GB picked), MTP 3 | 15.14 | 5.05 | 72.2% | 147 |
+| llama.cpp, 8 / 10 threads, no limit | 6.57 / 4.80 | 3.20 / 3.47 | | |
+
+The engine at an 8 GB budget generates 1.6-1.7x llama.cpp's speed with no limit, and processes prompts
+2.4x faster. The earlier 1.8-3.6 tok/s rows above were the noisy series before these fixes.
+
+**What does not help here:**
+- **The SSD is the ceiling for misses:** random 1.75 MB direct reads top out at 1.38 GB/s (Micron 2400,
+  QLC), and one I/O thread already gets 1.19 GB/s. More I/O threads or a deeper queue gain nothing.
+- **Prefetch** of the next layer's likely experts, N = 3 to 10: 1-2%, inside the noise. Off stays the
+  default; the tuner no longer measures it.
+- **Pool dispatch:** 1.6 us per task (about 200 us when the workers had gone to sleep): not a cost.
+
+**Tuner:** now one warm-up and MTP 3 against off in alternating order (on, off, off, on), prefetch no longer
+measured: 60 s at 8G on this laptop (was 8-9 minutes). It picked MTP 3, which matches the rows.
+
+**Still slow:** time to first token is ~32 s for the 494-token bench prompt (15.8 tok/s). Prompt
+processing and the SSD wait are the two remaining big costs (step 6).
 
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
