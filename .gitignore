@@ -36,6 +36,8 @@ venv/
 models/
 *.gguf
 *.bin
+# the 2-layer reference subset for golden_small (~9 MB), kept in the repo as SPEC.md says
+!tests/golden_small/*/tensors/*.bin
 *.safetensors
 *.q4repack
 

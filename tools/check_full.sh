@@ -20,9 +20,15 @@
 #   tools/check_full.sh [PACKED]       env: ENGINE_ARGS (e.g. "--ram-budget 8G"), REF (~/ref), ONLY (teacher|kld)
 #   QUICK=1 (make check-quick): 5 prompts (~1.5k tokens) and 8 KLD chunks, each against the noise floor of
 #   the same subset. For the inner loop only; the full check gates each part and milestone.
+#
+#   Without llama.cpp (on Windows, or any machine with a copy of the reference): when the floors are already
+#   in $REF (floor_teacher.txt, kld/floor*_ub1.log), only the engine and Python run. From Git Bash:
+#     QWEN4=./qwen4.exe PYTHON="py -3" THREADS=8 REF=/d/ref tools/check_full.sh /c/path/to/model
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PACKED=${1:-$HOME/packed}
+QWEN4=${QWEN4:-./qwen4}
+PYTHON=${PYTHON:-python3}
 REF=${REF:-$HOME/ref}
 MODEL=${MODEL:-$HOME/models/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}
 LLAMA=${LLAMA:-$HOME/llama.cpp/build/bin}
@@ -35,7 +41,7 @@ if [ -n "${QUICK:-}" ]; then
   CHUNKS=8; SUF="_quick"
 fi
 OUT=${OUT:-$(mktemp -d)}
-make -s qwen4 build/refdump >/dev/null 2>&1 || make -s qwen4
+if [ "$QWEN4" = ./qwen4 ]; then make -s qwen4 build/refdump >/dev/null 2>&1 || make -s qwen4; fi
 mkdir -p "$OUT"
 echo "results in $OUT"
 
@@ -51,7 +57,7 @@ if [ "${ONLY:-teacher}" = teacher ] || [ -z "${ONLY:-}" ]; then
   fi
   for p in "${PROMPTS[@]}"; do
     n=$(basename "$p" .txt)
-    r=$(./qwen4 run -m "$PACKED" -t "$THREADS" --tokens "$REF/$n/long/tokens.i32" --teacher "$REF/$n/long/gen.i32" ${ENGINE_ARGS:-} 2>/dev/null | grep '^teacher:' || echo "teacher: 0/1 agree, 0 near-ties, 1 hard misses (engine failed)")
+    r=$("$QWEN4" run -m "$PACKED" -t "$THREADS" --tokens "$REF/$n/long/tokens.i32" --teacher "$REF/$n/long/gen.i32" ${ENGINE_ARGS:-} 2>/dev/null | tr -d '\r' | grep '^teacher:' || echo "teacher: 0/1 agree, 0 near-ties, 1 hard misses (engine failed)")
     echo "$n $r"
   done > "$OUT/engine_teacher.txt"
 fi
@@ -63,10 +69,10 @@ if [ "${ONLY:-kld}" = kld ] || [ -z "${ONLY:-}" ]; then
     "$LLAMA/llama-perplexity" -m "$MODEL" -c 512 -b 512 -ub 1 --chunks $CHUNKS -t "$THREADS" --kl-divergence-base "$KLD/base.kld" --kl-divergence > "$FLOOR.tmp" 2>&1
     mv "$FLOOR.tmp" "$FLOOR"
   fi
-  ./qwen4 kld -m "$PACKED" -t "$THREADS" --kld-base "$KLD/base.kld" --chunks $CHUNKS ${ENGINE_ARGS:-} 2>/dev/null | grep '^kld:' > "$OUT/engine_kld.txt"
+  "$QWEN4" kld -m "$PACKED" -t "$THREADS" --kld-base "$KLD/base.kld" --chunks $CHUNKS ${ENGINE_ARGS:-} 2>/dev/null | tr -d '\r' | grep '^kld:' > "$OUT/engine_kld.txt"
 fi
 
-python3 - "$REF" "$OUT" "$KLD" "$SUF" <<'EOF'
+$PYTHON - "$REF" "$OUT" "$KLD" "$SUF" <<'EOF'
 import os, re, sys
 ref, out, kld, suf = sys.argv[1:5]
 fails = []

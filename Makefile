@@ -85,7 +85,7 @@ $(B)/test_loader$(EXE): tests/test_loader.c $(LIB_OBJ) $(RES_OBJ)
 # Windows build, cross-compiled; windows-test runs the tests (from WSL, Windows programs run directly)
 WIN_MAKE = $(MAKE) TARGET=windows B=build/win
 windows:
-	$(WIN_MAKE) qwen4.exe build/win/test_kernels.exe build/win/test_units.exe
+	$(WIN_MAKE) qwen4.exe build/win/test_kernels.exe build/win/test_units.exe build/win/test_blocks.exe
 windows-test: windows
 	build/win/test_kernels.exe
 	build/win/test_units.exe
@@ -131,7 +131,7 @@ clean:
 
 .PHONY: all test asan tsan check-full check-quick check-loader release release-windows windows windows-test clean
 
-$(B)/test_blocks: tests/test_blocks.c $(LIB_OBJ)
+$(B)/test_blocks$(EXE): tests/test_blocks.c $(LIB_OBJ) $(RES_OBJ)
 	$(CC) $(V3) -o $@ $^ $(LDLIBS)
 
 # release binary: fully static, so it runs on any x86-64 Linux regardless of glibc version
