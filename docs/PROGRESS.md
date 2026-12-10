@@ -2,6 +2,23 @@
 
 Newest first within each section. Dates are 2026.
 
+## Plan step 3: rented Linux box (10 Dec)
+
+The box (vast.ai container): AMD Ryzen Threadripper PRO 3955WX, 16 cores / 32 threads, AVX2 + FMA (no
+AVX-512 used), 125 GB RAM, 211 GB overlay disk. Not the old EPYC 7282 box: its rows are not comparable
+with the older ones.
+- **fio read 5.2 GB/s, above the drive's rating, so the host may be caching reads.** Unthrottled SSD
+  rows on this box may therefore be optimistic; the `--io-limit 2G`/`1G` rows are not affected as long
+  as the real disk is faster than the limit.
+- llama.cpp built at 279ba5e (tests/ref_small/llama_commit.txt).
+- Model: the two UD-Q4_K_M splits from the pinned Hugging Face commit 3260a77d6f04, downloaded once.
+- wikitext-2 test text from llama.cpp's scripts/get-wikitext-2.sh source (ggml-org/ci
+  wikitext-2-raw-v1.zip); wiki.test.raw SHA-256 173c87a5...7dd08.
+- `base.kld` command (settings read from tests/ref_small/kld/base.log; the old box's PPL was 6.4170):
+
+      llama-perplexity -m <split 1> -f wiki.test.raw -c 512 -b 2048 --chunks 40 -t 16 \
+          --kl-divergence-base ~/ref/kld/base.kld
+
 ## Status (9 Dec, night)
 
 | Milestone | State | Evidence |
