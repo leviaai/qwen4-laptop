@@ -24,13 +24,24 @@ with the older ones.
   its own numbers exactly (4 chunks rerun with another job running: identical), so the old box most
   likely used a different wikitext file (its source and hash were not recorded). The KLD rules
   are relative to a floor on the same base, so all floor logs are recomputed against the new base; the
-  old ones (tests/ref_small/kld/* before 10 Dec) belong to the old base and must not be compared
+  old ones (now tests/ref_small/kld/old_base/) belong to the old base and must not be compared
   with new numbers.
 - Reference dumps for all 20 prompts remade (~/ref, 27 GB). tests/golden_small came out byte-identical
   to the old box's, so llama.cpp's numerics are the same here; this supports the text, not the CPU, as
   the cause of the PPL gap above.
 - `make test` with the model: tokenizer ids identical on all 20 prompts; every block of all 40 layers
   matches llama.cpp on its own inputs (cosine >= 0.99999, same top-8 experts). PASS.
+- `make check-full`: **PASS** (review-fixes at fce9751, 16 threads, floors on the new base):
+
+  | check | engine | llama.cpp floor | rule | margin |
+  |---|---|---|---|---|
+  | teacher agreement (6601 tokens) | 96.62% | 97.12% (--no-repack) | >= floor - 1 pt | -0.50 pt |
+  | mean KLD (40 chunks) | 0.026391 | 0.025658 (-ub 1) | <= 1.10 x | 1.03 x |
+  | 99% KLD | 0.298238 | 0.281382 | <= 1.10 x | 1.06 x |
+  | same top token | 93.57% | 93.36% | >= floor - 0.5 pt | +0.21 pt |
+  | perplexity | 6.4899 | 6.4642 | within 0.5% | +0.40% |
+
+  The 40-chunk floor (floor_ub1.log) and the 8-chunk quick floor are committed in tests/ref_small/kld.
 
 ## Status (9 Dec, night)
 
