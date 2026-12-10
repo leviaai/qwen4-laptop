@@ -185,6 +185,23 @@ Laptop: Intel Core i5-1335U (2 P + 8 E cores, AVX-VNNI), 16.8 GB RAM, internal N
   itself; tune.json keys on the budget before raising. doctor says the same instead of a plain plan
   line. Checked with 3.5 GB held by another process: starts, warns, answers, peak RSS 3.73 GB, 2.6 tok/s.
 - First answers (cold cache, Defender not excluded, MTP 3): 3.05 tok/s at a 5.0 GB auto budget.
+- **Correctness on Windows, real model:** golden_small layers 0-1 pass on both prompts; tokenizer ids
+  match llama.cpp on all 20 prompts; every block of all 40 layers matches on its own inputs (cosine
+  >= 0.99999, same top-8). The golden_small tensors had never been committed (`*.bin` was ignored), so
+  that test had only ever run on the boxes that had them locally; they are in the repo now (9 MB).
+- **check-full on Windows: PASS** (qwen4.exe, 8 threads, automatic budget, floors from the step 3
+  reference pack; no llama.cpp on the laptop; 87.8 min). Next to the step 3 box (Linux):
+
+| check | Windows laptop | Linux box | rule |
+|---|---|---|---|
+| teacher agreement | 96.64% (floor 97.12%, -0.48 pt) | -0.50 pt | >= floor - 1 pt |
+| mean KLD | 0.026540 (1.03x floor) | 1.03x | <= 1.10x |
+| 99% KLD | 0.296213 (1.05x) | 1.06x | <= 1.10x |
+| same top token | 93.38% (+0.02 pt) | +0.21 pt | >= floor - 0.5 pt |
+| perplexity | 6.4584 vs 6.4642 (-0.09%) | +0.40% | within 0.5% |
+
+  The Windows build (MinGW, same kernels) lands where the Linux one does; the small differences are
+  the thread count (8 vs 16 changes the order of float sums).
 
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
