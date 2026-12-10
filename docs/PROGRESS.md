@@ -87,7 +87,7 @@ with the older ones.
 | v0.9 Linux release | released as v0.9-linux | static binary, install.sh (peak-space check, --keep-gguf), `qwen4 doctor` |
 | M8 prompt GEMM | on hold | owner's decision 9 Dec: real laptop numbers first |
 
-### Review fixes (10 Dec): on branch `review-fixes`, not yet checked with the model
+### Review fixes (10 Dec): checked with the model, merged into main, released as v0.9.1-linux
 Built and tested in WSL (Ubuntu 24.04, gcc 13): `make test` (with the new tests/test_units.c), `make asan`,
 `make tsan`, `tools/test_repack.py`. Each new test was checked by putting the old bug back: it fails.
 - install.sh: the GGUF comes from the pinned Hugging Face commit (3260a77d6f04), not `main`, so a
@@ -131,9 +131,32 @@ natively on the test laptop (i5-1335U, 2P + 8E cores, Windows 11) and on GitHub'
   experts.bin and ngram.bin, chat in a real console (UTF-8 holdback, a real Ctrl-C key press: the test
   sends a generated event), Defender's first-read scan. All are plan step 5.
 
+### Tuner and windows-port with the model (10 Dec, step 3 box)
+windows-port rebased onto main (v0.9.1-linux). `make test` with the model and `make check-full` pass,
+with the same numbers as main (check-full run with QWEN4_NO_TUNE=1, so the check did not tune).
+`qwen4 tune -m ~/packed` (Threadripper PRO 3955WX, 16 cores, uncapped disk), about a minute each:
+
+| --ram-budget | threads | MTP drafts | prefetch | tuner's tok/s |
+|---|---|---|---|---|
+| 8G | 14 (67.2 GB/s; best 68.7 at 15) | 3 (3: 16.42, 2: 16.12, 1: 14.31, 0: 12.03) | on (17.96) | 17.96 |
+| 16G | 15 (68.7 GB/s; 14 gave 67.1, just outside 3% of 69.3 at 16) | 3 (3: 22.93, 2: 20.50, 1: 20.46, 0: 16.81) | on (25.38) | 25.38 |
+
+- **Prefetch "on" is not confirmed.** The tuner measures it last, after four runs that may have warmed the
+  cache, and on its short workload (48-token prompt + 32 tokens). A bench A/B right afterwards (4 rows each,
+  alternating, bench/results.csv "tuner prefetch A/B") gave 8G 15.27 / 8.73 tok/s without prefetch and
+  9.21 / 9.35 with it; 16G 19.53 / 19.44 without and 15.80 / 20.01 with it. The box had turned noisy
+  (8G MTP-on was 15.85 an hour earlier; two prompt rows fell to ~26 tok/s), possibly the host's read cache
+  after a 21 GB archive was written. No sign of a prefetch gain. Before step 5 trusts the tuner's prefetch
+  choice: measure on/off alternately and repeat, not once at the end.
+- Threads: the pick moves between 14 and 15 with < 2% noise. Both are fine; the sweep tests only
+  2, 4, 8, 14, 15, 16.
+- tune.json holds one record: the 16G run replaced the 8G one, so switching budgets re-measures each time.
+- MTP 3 drafts is right here at both budgets (the disk is fast); the 1 GB/s rows say 0 drafts on slow disks.
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
-  automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off).
+  automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;
+  31% on the step 3 box with the sleeping throttle).
 
 ### Speed (bench/results.csv, AMD EPYC 7282, 16 threads, ~500-token prompt + 256 greedy tokens)
 
