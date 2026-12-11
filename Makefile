@@ -35,7 +35,7 @@ V3      := $(BASE) -march=x86-64-v3 -mno-avx512f
 # built for plain x86-64: entry point, CPU check, platform layer, scalar reference
 PLAIN_SRC := src/main.c src/cpu.c $(PLATFORM) src/kernels_scalar.c
 # everything else assumes AVX2 is present
-V3_SRC    := src/kernels_avx2.c src/json.c src/loader.c src/model.c src/tokenizer.c src/sampler.c \
+V3_SRC    := src/kernels_avx2.c src/kernels_avxvnni.c src/json.c src/loader.c src/model.c src/tokenizer.c src/sampler.c \
              src/experts.c src/ngram.c src/decode.c src/tuner.c
 
 PLAIN_OBJ := $(PLAIN_SRC:src/%.c=$(B)/%.o)
@@ -65,6 +65,8 @@ $(PLAIN_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
 
 $(V3_OBJ): $(B)/%.o: src/%.c src/*.h | $(B)
 	$(CC) $(V3) -c $< -o $@
+# AVX-VNNI code: only reached after the CPUID check (cpu.c)
+$(B)/kernels_avxvnni.o: V3 += -mavxvnni
 
 qwen4$(EXE): $(PLAIN_OBJ) $(V3_OBJ) $(RES_OBJ)
 	$(CC) $(EXTRA) -o $@ $^ $(LDLIBS)

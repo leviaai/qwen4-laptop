@@ -34,6 +34,7 @@ static inline void qw_dotn(int type, int n, const void *w, const void *const *x,
 
 void qw_kernels_init_scalar(qw_kernels *k);
 void qw_kernels_init_avx2(qw_kernels *k);    // only call when CPUID reports AVX2 + FMA + F16C
+void qw_kernels_init_avxvnni(qw_kernels *k); // AVX2 plus AVX-VNNI dot products; only when CPUID reports avxvnni
 
 #define qw_vec_silu(n, y, x) qw_k.silu(n, y, x)
 #define qw_vec_swiglu(n, y, x, g) qw_k.swiglu(n, y, x, g)

@@ -201,6 +201,48 @@ static void test_elementwise(void) {
     }
 }
 
+// AVX-VNNI kernels: bit-identical to the AVX2 ones (dot and dotn, nx 1..4) on every type they replace
+static void test_vnni(void) {
+    if (!qw_cpu_has_avxvnni()) { printf("  avx-vnni: this CPU has none, skipped\n"); return; }
+    qw_kernels av, vn;
+    qw_kernels_init_avx2(&av);
+    qw_kernels_init_avxvnni(&vn);
+    for (int type = 0; type < QW_NTYPES; type++) {
+        if (vn.dot[type] == av.dot[type] && vn.dotn[type] == av.dotn[type]) continue;
+        const int vt = qw_vec_dot_type(type);
+        int bad = 0;
+        for (int n = 256; n <= 4096; n *= 4) {
+            const size_t qb = qw_row_bytes(vt, n);
+            void *w = malloc(qw_row_bytes(type, n));
+            float *x = malloc(n * sizeof(float));
+            uint8_t *xq = malloc(4 * qb + 64);
+            for (int trial = 0; trial < 100; trial++) {
+                random_blocks(type, w, n);
+                qw_k = av;
+                const void *xs[4];
+                for (int k = 0; k < 4; k++) {
+                    for (int i = 0; i < n; i++) x[i] = rndf() * (float) (1 + 30 * (trial % 3 == 0) * (k + 1));
+                    qw_quantize_act(vt, x, xq + k * qb, n);
+                    xs[k] = xq + k * qb;
+                }
+                for (int k = 0; k < 4; k++) {
+                    const float a = av.dot[type](n, w, xs[k]), b = vn.dot[type](n, w, xs[k]);
+                    bad += memcmp(&a, &b, 4) != 0;
+                }
+                if (vn.dotn[type])
+                    for (int nx = 1; nx <= 4; nx++) {
+                        float out[4];
+                        vn.dotn[type](n, w, xs, nx, out);
+                        for (int k = 0; k < nx; k++) { const float r = av.dot[type](n, w, xs[k]); bad += memcmp(&r, &out[k], 4) != 0; }
+                    }
+            }
+            free(w); free(x); free(xq);
+        }
+        printf("  avx-vnni %-7s dot and dotn vs avx2  %s\n", qw_type_name(type), bad ? "NOT bit-identical" : "bit-identical  ok");
+        failures += bad != 0;
+    }
+}
+
 int main(void) {
     if (!qw_cpu_has_avx2()) { printf("no AVX2: only scalar kernels exist, nothing to compare\n"); return 0; }
     printf("kernel tests\n");
@@ -213,6 +255,7 @@ int main(void) {
         for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) test_dot(types[t], sizes[s]);
     for (size_t t = 0; t < sizeof types / sizeof types[0]; t++) { test_dotn(types[t], 256); test_dotn(types[t], 2048); }
     test_elementwise();
+    test_vnni();
     printf(failures ? "FAILED (%d)\n" : "all kernel tests passed\n", failures);
     return failures != 0;
 }

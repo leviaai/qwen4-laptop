@@ -26,6 +26,7 @@ void qw_cpu_check_or_die(void) {
 
 void qw_cpu_init_kernels(int force_scalar) {
     if (force_scalar || !qw_cpu_has_avx2()) qw_kernels_init_scalar(&qw_k);
+    else if (qw_cpu_has_avxvnni() && !getenv("QWEN4_NO_VNNI")) qw_kernels_init_avxvnni(&qw_k);
     else qw_kernels_init_avx2(&qw_k);
 }
 
