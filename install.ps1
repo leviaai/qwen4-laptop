@@ -32,7 +32,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is many times slower with the progress bar
 
 $Repo = if ($env:QWEN4_REPO) { $env:QWEN4_REPO } else { 'leviaai/qwen4-laptop' }
-if (-not $Version) { $Version = 'v1.0.0' }
+if (-not $Version) { $Version = 'v0.10.0-rc2' }
 if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'qwen4' }
 if (-not $DownloadDir) { $DownloadDir = Join-Path $InstallDir 'gguf' }
 if ($env:QWEN4_KEEP_GGUF -eq '1') { $KeepGguf = $true }

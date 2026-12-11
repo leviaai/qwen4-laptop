@@ -11,7 +11,7 @@
 #
 # Environment:
 #   QWEN4_HOME        install folder (default ~/.qwen4): bin/qwen4, model/
-#   QWEN4_VERSION     release tag (default v0.9.1-linux)
+#   QWEN4_VERSION     release tag (default v0.10.0-rc2)
 #   QWEN4_REPO        GitHub repo (default leviaai/qwen4-laptop)
 #   QWEN4_BIN         use this local binary instead of downloading one
 #   QWEN4_MODEL_REPO  Hugging Face repo holding a packed model folder (skips the repack)
@@ -28,7 +28,7 @@ for arg in "$@"; do
 done
 
 QWEN4_HOME=${QWEN4_HOME:-$HOME/.qwen4}
-VERSION=${QWEN4_VERSION:-v0.9.1-linux}
+VERSION=${QWEN4_VERSION:-v0.10.0-rc2}
 REPO=${QWEN4_REPO:-leviaai/qwen4-laptop}
 GGUF_REPO=unsloth/Qwen4-35B-A3B-GGUF
 # the Hugging Face commit the checksums below belong to: downloading from this commit instead of main
