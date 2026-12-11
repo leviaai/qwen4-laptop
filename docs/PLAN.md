@@ -4,13 +4,14 @@ The ordered steps from where the project is now (10 Dec 2026) to the v1 release 
 order: each step ends with an exit check, and the next step builds on it. Record results and lessons in
 docs/PROGRESS.md as usual.
 
-**Where things stand.** M0-M7 are done and `v0.9-linux` is released. The branch `review-fixes` holds the
-fixes from the 10 Dec review. They pass every test that runs without the model, on GitHub Actions too, but
-have not yet been checked with the model. Steps 1-2 (the Windows port and the self-tuner) are done on
-`windows-port`, without the model. Still missing for v1:
-- Checking all of it with the model: step 3 on Linux, step 5 on Windows.
-- The M8 speed work.
-- Any measurement on a real laptop.
+**Where things stand (11 Dec).** M0-M7 are done; `v0.9.1-linux` is the last full release (`main`). Steps 1-3
+are done, step 5 mostly, step 6 as far as the laptop numbers lead. Everything newer is on `windows-port` and
+in the pre-release `v0.10.0-rc3` (Windows and Linux): check-full passes on Windows, and on the test laptop the
+engine runs at ~6 tok/s on the bench and 4.3-5.5 in chat at 8 GB, against llama.cpp's 3.2-3.5. Still missing
+for v1:
+- An 8 GB machine (step 5 item 5 or step 7), battery and sustained runs.
+- The installer on a clean machine (step 7).
+- Merging `windows-port` into `main` and the v1 release.
 
 **Machines.**
 
@@ -175,6 +176,8 @@ The MinGW-w64 cross-compiler in WSL is already installed (10 Dec).
 **Status (10 Dec):** items 1, 2 and 4 done; 3 done except battery, a Defender exclusion and the USB drive
 (deferred by the owner); 5 not started; 6 done (the tuner measures only threads and MTP 3 against off,
 in 60 s here). Engine at 8G: 5.6 tok/s against llama.cpp's 3.2-3.5 with no limit; details in PROGRESS.md.
+**Update (11 Dec):** check-full passes on Windows; every laptop number was measured with Defender on (no
+exclusion tested, by the owner's choice). Still open: item 5 (8 GB), battery, sustained runs, the USB drive.
 
 Rebase `windows-port` on the new `main` first.
 1. **Install for real** with `install.ps1`: the download goes to the USB drive and the model to C:. Also test
@@ -219,6 +222,12 @@ an 8 GB machine. Likely candidates:
   hold them back.
 
 Each change needs check-full to pass and benchmark rows before it is merged.
+
+**Status (11 Dec, afternoon):** overlapping SSD reads measured with a perfect predictor (a replayed trace):
++20-25% at best, and only if the guesses are a whole layer early and nearly always right; realistic
+guessers lose. Not built. Found and fixed: the warm start kept the previous topic's experts (after a chat,
+bench 4.7 -> 6.25 tok/s at 8G). Windows auto-budget margin 2 -> 1.5 GB. Real-use finding: with a normal
+desktop open only ~7 GB is free on the 16 GB laptop, giving a ~5 GB budget and ~3 tok/s; the README says so.
 
 **Status (11 Dec, overnight):** done and checked (check-full PASS on 39fa046): 512-token prompt batches,
 vector exp for the draft confidence, cache without the admission rule, AVX-VNNI for Q8_0, token embeddings

@@ -408,6 +408,22 @@ baseline, which drifted 3.2-5.8 tok/s with what else ran, so only side-by-side p
   less (2.0-2.4 tokens per pass against 2.33-2.4), and each new topic needs different experts. Expect
   4.3-5.5 tok/s in a chat at 8G on this laptop, against 6.0-6.3 on the bench.
 
+**Pre-releases and where things stand (11 Dec, end of day).**
+- **v0.10.0-rc2** (owner approved; tag on e24291b): the laptop speed work and the 1.5 GB Windows margin.
+  **v0.10.0-rc3** (owner approved; tag on 241fbeb): adds the warm-start fix. Both built from a
+  `git -c core.autocrlf=false archive` export with `QW_VERSION=... make release release-windows` in WSL;
+  kernel and unit tests pass on the export; the Windows exe answered correctly with the real model; the
+  files downloaded back from GitHub match SHA256SUMS. Both are marked pre-release ("Latest" stays
+  v0.9.1-linux); on `windows-port` both installers default to rc3. `main` is unchanged (ba65f88).
+- The owner's own install on the laptop (rc2) confirmed the free-RAM finding above; README now has a "Getting
+  the best speed" section with the measured situations and recommendations.
+- **Next:** test rc3 on another PC, ideally an 8 GB one (or msconfig "Maximum memory" 8192 MB on the laptop);
+  then the battery run and a 5-minute sustained run; then decide on merging `windows-port` into `main`.
+  Leads not pursued: a more accurate expert predictor (the prefetch ceiling is +20-25%, see above); a bolder
+  automatic budget that lets Windows compress idle programs (to measure: `--ram-budget` above free RAM with
+  a browser open, and whether the other programs stay responsive); the `<|im_end|>` that `run` prints after
+  its answer (chat hides it).
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;

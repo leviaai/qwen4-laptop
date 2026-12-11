@@ -1,24 +1,26 @@
 # qwen4-laptop
 
-A single-purpose C engine that runs **Qwen4-35B-A3B** on an ordinary x86 Linux machine with 8 GB of RAM
-and an SSD. Only the 3 GB backbone has to stay in RAM. The experts (21 GB) and the n-gram table (12 GB) are read from the SSD as each token
+A single-purpose C engine that runs **Qwen4-35B-A3B** on an ordinary x86 laptop or PC (Linux or Windows) with
+8 GB of RAM and an SSD. Only the 3 GB backbone has to stay in RAM. The experts (21 GB) and the n-gram table (12 GB) are read from the SSD as each token
 needs them, through a RAM cache sized to the machine.
 
-**Status: v0.9, a preview.** Linux is released. The Windows build passes its tests but has not yet been checked with
-the model; it ships with v1, together with the self-tuner and kernel tuning (including faster prompt processing).
+**Status: pre-release v0.10.0-rc3, for testing.** Windows and Linux builds, the self-tuner and the laptop speed work.
+Checked with the model on a Linux server and on one Windows laptop (i5-1335U, 16 GB): the output matches llama.cpp
+within its own noise. Not yet measured: an 8 GB machine, battery power, long sustained runs. The last full release is
+v0.9.1-linux.
 See [docs/PROGRESS.md](docs/PROGRESS.md) for what is done, how it is checked and the open problems, and
 [docs/PLAN.md](docs/PLAN.md) for the steps to v1.
 
 ## Install
 
-Linux:
-```bash
-curl -fsSL https://raw.githubusercontent.com/leviaai/qwen4-laptop/main/install.sh | bash
+Windows 10 (1903 or newer) or 11, in PowerShell (pre-release v0.10.0-rc3):
+```powershell
+irm https://raw.githubusercontent.com/leviaai/qwen4-laptop/v0.10.0-rc3/install.ps1 | iex
 ```
 
-Windows 10 (1903 or newer) or 11, in PowerShell, from v1:
-```powershell
-irm https://raw.githubusercontent.com/leviaai/qwen4-laptop/main/install.ps1 | iex
+Linux (pre-release v0.10.0-rc3; use `main` instead of the tag for the v0.9.1-linux release):
+```bash
+curl -fsSL https://raw.githubusercontent.com/leviaai/qwen4-laptop/v0.10.0-rc3/install.sh | bash
 ```
 On Windows the download can go to another drive, such as a USB disk (`$env:QWEN4_DOWNLOAD = "D:\qwen4-download"`
 before running it): only the 35 GB model has to be on the SSD. Repacking needs Python 3 (`winget install Python.Python.3.12`).
@@ -50,8 +52,41 @@ streams experts from its SSD). The results are kept in `tune.json` in the cache 
 
 Useful options: `--ram-budget 8G` caps all memory the engine uses. Without it, the engine keeps the whole model memory-mapped
 if it fits in free RAM, and otherwise streams from the SSD within free RAM minus 1 GB (1.5 GB on Windows). Other options: `-t N` for threads
-(default: measured), `--no-mtp` / `--mtp-max N` (these skip the measurement), `--prefetch` (off by default: it has not paid on any SSD measured), `--effort low|medium|high|off` for reasoning effort, `--temp`, `--greedy`.
+(default: measured), `--no-mtp` / `--mtp-max N` (these skip the measurement), `--prefetch` (off by default: it has not paid on any SSD measured), `--effort off|low|high|xhigh` for reasoning effort (off by default), `--temp`, `--greedy`.
 Run `qwen4 --help` for the rest.
+
+## Getting the best speed
+
+The engine keeps as many experts in RAM as it is allowed and reads the rest from the SSD for every token, so
+**free RAM decides the speed** more than anything else. What to expect on the test laptop (i5-1335U, 16 GB,
+NVMe, Windows 11, on the charger):
+
+| Situation | Free RAM | Budget it picks | Chat | Benchmark |
+|---|---|---|---|---|
+| Browser, editor and WSL open | ~7 GB | ~5 GB | ~2.5-3 tok/s | ~3 tok/s |
+| Big programs closed | ~10 GB | ~8.5 GB | ~4.3-5.5 tok/s | ~6 tok/s |
+| llama.cpp, same laptop, for comparison | | | | 3.2-3.5 tok/s |
+
+An 8 GB laptop has not been measured yet. It will have much less RAM free, so expect it to be slower.
+
+1. **Close big programs before you start:** browsers, editors, games, virtual machines. On Windows, if you use
+   WSL, `wsl --shutdown` frees about 1 GB. Each GB freed goes to the expert cache, worth about 5% speed on the
+   test laptop. `qwen4 doctor` shows the budget the engine would use right now.
+2. **Plug in the charger.** Battery speed has not been measured.
+3. **Keep the screen on** (any brightness) during long answers. With the screen off, Windows caps this laptop's CPU
+   at about 1 GHz, which halves the speed.
+4. **Stay in one chat.** The first answer after starting is the slowest, because the cache is still filling; it
+   speeds up over the next few answers. Short answers and changes of topic are slower than long answers on one
+   topic.
+5. **Let it tune once.** The first run on a new RAM budget spends a few minutes measuring what works best on your
+   machine (`qwen4 tune` to redo it, for example after a RAM upgrade).
+6. **Keep the model on an internal SSD.** USB drives and SATA SSDs are slower; `qwen4 doctor` measures the drive.
+7. **Forcing a bigger budget** (`--ram-budget 10G`) works when the other programs are idle: Windows compresses
+   them to make room. If the whole system starts to swap, it gets much slower instead, so go back to the
+   automatic budget.
+8. **Reasoning effort** (`--effort low|high`) makes the model think before it answers: better on maths and logic,
+   but longer to the answer. The default is off.
+9. **Antivirus:** every number here was measured with Windows Defender on and no exclusion; none is needed.
 
 ## Requirements
 
@@ -60,7 +95,7 @@ Run `qwen4 --help` for the rest.
 | CPU | x86-64 with AVX2 + FMA (Intel Haswell 2013+, AMD Zen 2017+) | 4+ cores |
 | RAM | 8 GB | 16 GB+ |
 | Disk | SSD, ~75 GB free during install, 35 GB after | NVMe |
-| OS | Linux x86-64 (any distro: the binary is static); Windows 10 1903+ or 11 (from v1) | |
+| OS | Linux x86-64 (any distro: the binary is static); Windows 10 1903+ or 11 (pre-release v0.10.0-rc3) | |
 
 Hard disks and slow eMMC are not supported. `qwen4 doctor` measures your drive.
 
