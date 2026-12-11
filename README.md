@@ -107,6 +107,9 @@ On a laptop (ASUS Vivobook 16: Intel Core i5-1335U, 2 performance + 8 efficiency
 - Windows caps this laptop's CPU at about 1 GHz while the screen is off, which halves the speed. Leave the screen
   on (any brightness) for long unattended runs.
 - Windows Defender real-time protection was on, with no exclusion, for every laptop number here.
+- A chat is slower than the bench: answers are short and each new topic needs other experts. At 8 GB on this
+  laptop expect about 4.3-5.5 tok/s. With a browser and editor open, free RAM can fall to ~7 GB, the
+  automatic budget to ~5 GB and speed to ~3 tok/s; `qwen4 doctor` shows the budget it would use.
 - Measurements on an 8 GB laptop are still to come.
 - Generation is faster than llama.cpp: +6% without MTP, +38% with it.
 - Prompt processing is about 25% slower than llama.cpp; a faster prompt path is planned.

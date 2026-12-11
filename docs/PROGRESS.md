@@ -388,6 +388,26 @@ baseline, which drifted 3.2-5.8 tok/s with what else ran, so only side-by-side p
   with a much more precise predictor (e.g. one trained on recorded traces).
 - **Defender:** real-time protection was on, with no exclusion, for every laptop run (overnight and these).
 
+**Real use of v0.10.0-rc2 on the laptop, and a warm-start bug (11 Dec, afternoon).**
+- **Free RAM is what users actually get:** with a browser, VS Code and WSL open, doctor saw 6.7-7.1 GB free,
+  the automatic budget was 5.1-5.5 GB (under 2 GB of expert cache), and answers ran at 2.5-3.2 tok/s (hits
+  23-37%, 340-430 MB/token). After closing the browser and `wsl --shutdown`: 10.1 GB free, 8.5 GB budget,
+  the tuner measured 6.33 tok/s. On a 16 GB laptop with a normal desktop, ~7 GB free is typical; an 8 GB
+  laptop will have far less. This, not the kernels, is the main limit on real-world speed.
+- **Bug: the warm start kept the last topic's experts.** It restored each expert's saved use count, so after
+  a chat the previous topic's experts outranked everything the new text used, and new experts evicted each
+  other (a unit test with the old code: 1 of 8 newly used experts stayed cached). Bench at 8G after a
+  five-message chat: 4.72/4.59 tok/s, 64.1% hits, 190 MB/token; with warmed experts at count 0: 6.01/6.27,
+  79.9%, 107 MB/token; no warm start: 6.04/6.15, 79.0%. Same topic (bench after bench): old 5.86/5.74
+  (76.4%), fixed 6.32/6.33 (80.3%). A five-message chat after the bench (greedy, identical hit rates in both
+  rounds): old 4.3-5.0 tok/s per answer (mean 4.5), fixed 4.2-5.6 (mean 5.0; first two answers +25%).
+  Fixed in 0323420. Rows (bench/results.csv, WARM=1, "warm start after a chat", 14:07-14:11): v0.10.0-rc2
+  exe 4.74/4.66 tok/s, 0323420 6.26/6.24. The commit column of the "before" rows says 0323420 but they ran
+  the rc2 exe (see notes); "-dirty" there is uncommitted docs only.
+- **Chat runs slower than the bench** at the same budget: answers are short (20-200 tokens), MTP accepts
+  less (2.0-2.4 tokens per pass against 2.33-2.4), and each new topic needs different experts. Expect
+  4.3-5.5 tok/s in a chat at 8G on this laptop, against 6.0-6.3 on the bench.
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;
