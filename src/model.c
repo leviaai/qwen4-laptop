@@ -1294,7 +1294,9 @@ int qw_mtp_forward(qw_ctx *c, const float *h_in, const int32_t *tokens, int T, i
             if (n_out != t) memcpy(c->x + (size_t) n_out * E, c->x + (size_t) t * E, sizeof(float) * (size_t) E);
             n_out++;
         }
-        PROF(P_HEAD, qw_matmul(&m->output, c->x, n_out, E, logits, h->n_vocab, c->qscratch));
+        // the draft only proposes (the verify pass uses the exact output matrix), so a 4-bit copy will do
+        const qw_mat *out = m->output_draft.data ? &m->output_draft : &m->output;
+        PROF(P_HEAD, qw_matmul(out, c->x, n_out, E, logits, h->n_vocab, c->qscratch));
     }
     return 0;
 }

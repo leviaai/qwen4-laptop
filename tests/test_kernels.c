@@ -243,6 +243,43 @@ static void test_vnni(void) {
     }
 }
 
+// IQ4_NL weight quantizer: the dequantized row stays close to the input (4-bit: a few % of the block max),
+// and a dot with the quantized row tracks the float dot
+static void test_quant_iq4_nl(void) {
+    const int n = 2048;
+    qw_kernels av;
+    qw_kernels_init_avx2(&av);
+    qw_k = av;
+    float *x = malloc(n * sizeof(float)), *r = malloc(n * sizeof(float)), *a = malloc(n * sizeof(float));
+    uint8_t *q = malloc(qw_row_bytes(QW_IQ4_NL, n)), *aq = malloc(qw_row_bytes(QW_Q8_0, n));
+    int bad = 0;
+    double worst = 0, worst_dot = 0;
+    for (int trial = 0; trial < 200; trial++) {
+        const float scale = (float) (1 + trial % 7) * (trial % 5 ? 1.f : 1000.f);
+        for (int i = 0; i < n; i++) { x[i] = rndf() * scale; a[i] = rndf(); }
+        if (trial % 13 == 0) for (int i = 0; i < 64; i++) x[i] = 0;   // all-zero blocks
+        qw_quantize_iq4_nl(x, q, n);
+        qw_dequant_row(QW_IQ4_NL, q, r, n);
+        for (int b = 0; b < n / 32; b++) {
+            float amax = 0, err = 0;
+            for (int j = 0; j < 32; j++) { amax = fmaxf(amax, fabsf(x[b * 32 + j])); err = fmaxf(err, fabsf(r[b * 32 + j] - x[b * 32 + j])); }
+            const double rel = amax > 0 ? err / amax : err;
+            if (rel > worst) worst = rel;
+            if (rel > 0.2) bad++;
+        }
+        double ref = 0, nx = 0, na = 0;
+        for (int i = 0; i < n; i++) { ref += (double) x[i] * a[i]; nx += (double) x[i] * x[i]; na += (double) a[i] * a[i]; }
+        qw_quantize_act(QW_Q8_0, a, aq, n);
+        const double d = fabs(qw_k.dot[QW_IQ4_NL](n, q, aq) - ref) / sqrt(nx * na);
+        if (d > worst_dot) worst_dot = d;
+        if (d > 0.02) bad++;
+    }
+    printf("  quantize IQ4_NL weights: worst block error %.1f%% of its max, worst dot error %.4f of |x||a|  %s\n",
+           100 * worst, worst_dot, bad ? "FAIL" : "ok");
+    failures += bad != 0;
+    free(x); free(r); free(a); free(q); free(aq);
+}
+
 int main(void) {
     if (!qw_cpu_has_avx2()) { printf("no AVX2: only scalar kernels exist, nothing to compare\n"); return 0; }
     printf("kernel tests\n");
@@ -256,6 +293,7 @@ int main(void) {
     for (size_t t = 0; t < sizeof types / sizeof types[0]; t++) { test_dotn(types[t], 256); test_dotn(types[t], 2048); }
     test_elementwise();
     test_vnni();
+    test_quant_iq4_nl();
     printf(failures ? "FAILED (%d)\n" : "all kernel tests passed\n", failures);
     return failures != 0;
 }

@@ -352,6 +352,27 @@ static void tune_prepare(opts *o) {
     }
 }
 
+typedef struct { const qw_mat *src; qw_mat *dst; int per; } draft_job;
+static void draft_task(void *ctx, int task, int thread) {
+    (void) thread;
+    const draft_job *j = ctx;
+    float row[8192];
+    const int r1 = QW_MIN(j->src->rows, (task + 1) * j->per);
+    for (int r = task * j->per; r < r1; r++) {
+        qw_dequant_row(j->src->type, j->src->data + (size_t) r * j->src->row_bytes, row, j->src->cols);
+        qw_quantize_iq4_nl(row, (uint8_t *) j->dst->data + (size_t) r * j->dst->row_bytes, j->src->cols);
+    }
+}
+static void build_draft_output(qw_model *m) {
+    const qw_mat *o = &m->output;
+    if (o->cols % 32 || o->cols > 8192 || o->type == QW_IQ4_NL) return;
+    qw_mat d = { QW_IQ4_NL, o->rows, o->cols, qw_row_bytes(QW_IQ4_NL, o->cols), NULL };
+    d.data = qw_alloc(d.row_bytes * (size_t) d.rows);
+    draft_job j = { o, &d, 256 };
+    qw_pool_run(draft_task, &j, (o->rows + j.per - 1) / j.per);
+    m->output_draft = d;
+}
+
 static void engine_open(engine *e, const opts *o) {
     char defdir[1024];
     const char *dir = model_dir(o, defdir, sizeof defdir);
@@ -392,12 +413,18 @@ static void engine_open(engine *e, const opts *o) {
     const int all_rows = o->dump_dir || !strcmp(o->cmd, "kld");
     e->logits = qw_alloc(sizeof(float) * (size_t) e->m.hp.n_vocab * (size_t) (all_rows ? o->batch : 8));
 
+    // MTP drafts read the output matrix once per drafted token: an IQ4_NL copy for them has about half the
+    // bytes of the Q8_0 original (laptop, 8G: draft 56 -> 41 ms per pass, the same drafts accepted).
+    // It is counted in the budget like any buffer, so the expert cache gives up its 286 MB.
+    if (o->mtp_max > 0) build_draft_output(&e->m);
+
     // RAM plan: the backbone is mapped (counted here), buffers are counted by qw_alloc; the rest of
     // the budget becomes the expert cache. Without a budget, experts are memory-mapped.
     qw_ngram_params np = { 0, 0 };
     qw_experts_params xp = { 0, 0, 2, 1, o->io_limit };
     if (budget && !o->force_mmap) {
-        const size_t used = qw_allocated_bytes() + e->m.backbone_size;
+        const size_t backbone = e->m.backbone_size - e->m.backbone_sparse;   // what stays in RAM
+        const size_t used = qw_allocated_bytes() + backbone;
         const size_t ngram_cache = 16u << 20;   // ~230k cached 72-byte rows
         const size_t margin = 256u << 20;
         const size_t ring = qw_experts_ring_bytes(&e->m);   // the expert bypass ring, for this model's blob size
@@ -421,7 +448,7 @@ static void engine_open(engine *e, const opts *o) {
         xp.cache_bytes = budget - fixed;
         xp.io_threads = 4;
         // the backbone mapping counts against the budget
-        qw_set_ram_budget(budget - e->m.backbone_size);
+        qw_set_ram_budget(budget - backbone);
     }
     e->m.experts = qw_experts_open(&e->m, xp);
     e->m.ngram = qw_ngram_open(&e->m, np);
@@ -442,7 +469,7 @@ static void engine_open(engine *e, const opts *o) {
     if (o->verbose)
         fprintf(stderr, "qwen4: loaded in %.1fs, kernels %s, %d threads, experts %s (%d cache slots), RAM allocated %.2f GB + backbone %.2f GB\n",
                 qw_time() - t0, qw_k.name, nth, xp.direct ? "direct" : "mmap", qw_experts_get_stats(e->m.experts).slots,
-                qw_allocated_bytes() / 1e9, e->m.backbone_size / 1e9);
+                qw_allocated_bytes() / 1e9, (e->m.backbone_size - e->m.backbone_sparse) / 1e9);
 }
 
 static void engine_close(engine *e) {
@@ -811,12 +838,15 @@ static int cmd_bench(const opts *o_in) {
     qw_dec_stats ds = qw_dec_get_stats(e.dec);
     if (o.out_tokens) { FILE *f = fopen(o.out_tokens, "wb"); fwrite(gen, 4, (size_t) ng, f); fclose(f); }
     printf("prompt_tokens=%d prompt_tps=%.2f gen_tokens=%d gen_tps=%.2f ttft_s=%.3f peak_rss_gb=%.2f expert_hit=%.3f "
-           "ssd_mb_per_tok=%.1f prefetch_useful=%.3f mtp_accept=%.3f tok_per_pass=%.2f prompt_ssd_mb_per_tok=%.1f\n",
+           "ssd_mb_per_tok=%.1f prefetch_useful=%.3f mtp_accept=%.3f tok_per_pass=%.2f prompt_ssd_mb_per_tok=%.1f "
+           "wait_ms_per_tok=%.1f prefetch_per_tok=%.2f draft_ms_per_pass=%.1f verify_ms_per_pass=%.1f\n",
            n_prompt, n_prompt / tp, n_gen, n_gen / tg, tp + tf, qw_peak_rss() / 1e9,
            (double) xs.hits / QW_MAX(1, xs.hits + xs.misses), xs.bytes_read / 1e6 / n_gen,
            (double) xs.prefetch_used / QW_MAX(1, xs.prefetch_issued),
            ds.drafted ? (double) ds.accepted / ds.drafted : 0.0, (double) ds.emitted / QW_MAX(1, ds.rounds),
-           xs0.bytes_read / 1e6 / n_prompt);
+           xs0.bytes_read / 1e6 / n_prompt,
+           1000 * xs.wait_s / n_gen, (double) xs.prefetch_issued / n_gen,
+           1000 * ds.t_draft / QW_MAX(1, ds.rounds), 1000 * ds.t_verify / QW_MAX(1, ds.rounds));
     footer(&e, ng, tg, tp + tf);
     qw_sampler_free(smp);
     free(gen);

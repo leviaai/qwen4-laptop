@@ -41,6 +41,9 @@ void qw_kernels_init_avxvnni(qw_kernels *k); // AVX2 plus AVX-VNNI dot products;
 
 // activation conversion into a weight type's vec_dot format; returns bytes written
 size_t qw_quantize_act(int vec_type, const float *x, void *y, int n);
+// weights to IQ4_NL (n a multiple of 32): the block's largest magnitude maps to the end of the table,
+// then one least-squares refit of the scale. Load-time only (the MTP draft's copy of the output matrix).
+void qw_quantize_iq4_nl(const float *x, void *y, int n);
 
 // row dequantization (scalar; used for embeddings and n-gram rows)
 void qw_dequant_row(int type, const void *src, float *dst, int n);

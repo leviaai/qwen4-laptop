@@ -81,7 +81,10 @@ typedef struct {
     const uint8_t *backbone;
     size_t backbone_size;
     int backbone_anon;          // read into huge-page memory (default) rather than file-mapped
+    const uint8_t *backbone_file;   // with backbone_anon: a file mapping for the sparsely read token embeddings
+    size_t backbone_sparse;     // bytes of backbone_size that were given back (read through backbone_file)
     qw_mat tok_embd, output, out_hc_down, out_hc_up;
+    qw_mat output_draft;   // optional IQ4_NL copy of output for the MTP draft (data NULL: use output)
     const float *out_hc_norm;
     qw_layer layers[QW_MAX_LAYERS];
     struct qw_experts *experts;

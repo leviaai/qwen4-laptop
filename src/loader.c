@@ -193,6 +193,20 @@ int qw_model_load(qw_model *m, const char *dir) {
     const qw_hparams *h = &m->hp;
     const int E = h->n_embd, H = h->hc * h->n_embd;
     m->tok_embd = mat(m, "token_embd.weight", E, h->n_vocab);
+    if (m->backbone_anon) {
+        // a prompt reads a few hundred of the 248k embedding rows: read them through a file mapping and give
+        // the copy's RAM back (~350 MB more for the expert cache)
+        size_t fsz = 0;
+        m->backbone_file = qw_mmap(path, &fsz);
+        if (m->backbone_file && fsz == m->backbone_size) {
+            const size_t off = (size_t) (m->tok_embd.data - m->backbone), len = (size_t) m->tok_embd.rows * m->tok_embd.row_bytes;
+            m->tok_embd.data = m->backbone_file + off;
+            m->backbone_sparse = qw_anon_discard(m->backbone + off, len);
+        } else if (m->backbone_file) {
+            qw_munmap(m->backbone_file, fsz);
+            m->backbone_file = NULL;
+        }
+    }
     m->output = mat(m, "output.weight", E, h->n_vocab);
     m->out_hc_norm = vec_f32(m, "output_hc_norm.weight", H);
     m->out_hc_down = mat(m, "output_hc_down.weight", H, h->hc_lr);
@@ -263,6 +277,7 @@ void qw_model_free(qw_model *m) {
         if (m->backbone_anon) qw_unload_anon(m->backbone, m->backbone_size);
         else qw_munmap(m->backbone, m->backbone_size);
     }
+    if (m->backbone_file) qw_munmap(m->backbone_file, m->backbone_size);
     json_free(m->manifest);
     memset(m, 0, sizeof *m);
 }

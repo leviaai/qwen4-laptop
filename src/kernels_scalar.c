@@ -141,6 +141,37 @@ static void quantize_q8_K_scalar(const float *x, void *vy, int n) {
     }
 }
 
+static inline int iq4nl_index(float v) {   // nearest table entry (the table is sorted)
+    int lo = 0, hi = 15;
+    while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (v < qw_kvalues_iq4nl[mid]) hi = mid; else lo = mid; }
+    return v - qw_kvalues_iq4nl[lo] <= qw_kvalues_iq4nl[hi] - v ? lo : hi;
+}
+
+void qw_quantize_iq4_nl(const float *x, void *vy, int n) {
+    block_iq4_nl *y = vy;
+    for (int b = 0; b < n / QK4_NL; b++) {
+        const float *xb = x + b * QK4_NL;
+        float amax = 0, max = 0;
+        for (int j = 0; j < QK4_NL; j++) if (fabsf(xb[j]) > amax) { amax = fabsf(xb[j]); max = xb[j]; }
+        uint8_t q[QK4_NL];
+        float d = 0;
+        if (amax > 0) {
+            const float id = (float) qw_kvalues_iq4nl[0] / max;   // the largest magnitude maps to -127
+            double sqx = 0, sq2 = 0;
+            for (int j = 0; j < QK4_NL; j++) {
+                q[j] = (uint8_t) iq4nl_index(xb[j] * id);
+                const double k = qw_kvalues_iq4nl[q[j]];
+                sqx += k * xb[j]; sq2 += k * k;
+            }
+            d = sq2 > 0 ? (float) (sqx / sq2) : 0;
+        } else {
+            for (int j = 0; j < QK4_NL; j++) q[j] = 8;   // table value 1, times d = 0
+        }
+        y[b].d = qw_f32_to_f16(d);
+        for (int j = 0; j < QK4_NL / 2; j++) y[b].qs[j] = (uint8_t) (q[j] | q[j + QK4_NL / 2] << 4);
+    }
+}
+
 size_t qw_quantize_act(int vt, const float *x, void *y, int n) {
     switch (vt) {
         case QW_F32: memcpy(y, x, (size_t) n * 4); return (size_t) n * 4;

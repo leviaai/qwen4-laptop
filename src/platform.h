@@ -40,6 +40,9 @@ void     qw_munmap(const void *p, size_t size);
 // read a whole file into anonymous (huge-page) memory: resident, never paged back to the file
 const void *qw_load_anon(const char *path, size_t *size);
 void     qw_unload_anon(const void *p, size_t size);
+// give back the RAM of the whole pages inside [p, p + len) of a qw_load_anon block (never read them again);
+// returns the bytes given back
+size_t   qw_anon_discard(const void *p, size_t len);
 int      qw_path_exists(const char *path);
 
 // ---- threads

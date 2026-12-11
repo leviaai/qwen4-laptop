@@ -270,6 +270,13 @@ void qw_unload_anon(const void *p, size_t size) {
     munmap((void *) p, (size + HUGE_2M - 1) / HUGE_2M * HUGE_2M);
 }
 
+size_t qw_anon_discard(const void *p, size_t len) {
+    const uintptr_t a = ((uintptr_t) p + 4095) & ~(uintptr_t) 4095, b = ((uintptr_t) p + len) & ~(uintptr_t) 4095;
+    if (b <= a) return 0;
+    if (madvise((void *) a, b - a, MADV_DONTNEED)) return 0;
+    return b - a;
+}
+
 int qw_path_exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
 
 int qw_cpu_count(void) {

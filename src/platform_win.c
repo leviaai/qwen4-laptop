@@ -435,6 +435,13 @@ const void *qw_load_anon(const char *path, size_t *size) {
 
 void qw_unload_anon(const void *p, size_t size) { (void) size; VirtualFree((void *) p, 0, MEM_RELEASE); }
 
+size_t qw_anon_discard(const void *p, size_t len) {
+    const uintptr_t a = ((uintptr_t) p + 4095) & ~(uintptr_t) 4095, b = ((uintptr_t) p + len) & ~(uintptr_t) 4095;
+    if (b <= a) return 0;
+    if (!VirtualFree((void *) a, b - a, MEM_DECOMMIT)) return 0;
+    return b - a;
+}
+
 // ---------------------------------------------------------------- CPUs
 
 int qw_cpu_count(void) {
