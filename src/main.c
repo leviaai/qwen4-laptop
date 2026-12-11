@@ -664,6 +664,9 @@ static int cmd_run(const opts *o) {
     if (o->verbose) {
         print_stats(&e, n, t_prompt, ng, t_gen);
         qw_prof_print(stderr, ng);
+        const qw_dec_stats ds = qw_dec_get_stats(e.dec);
+        if (ds.rounds) fprintf(stderr, "MTP: %llu passes, draft %.1f ms and verify %.1f ms per pass\n", (unsigned long long) ds.rounds,
+                               1000 * ds.t_draft / ds.rounds, 1000 * ds.t_verify / ds.rounds);
         fprintf(stderr, "generation CPU time %.1fs over %.1fs wall with %d threads = %.0f%% busy (spin-waiting counts as busy)\n",
                 cpu, t_gen, qw_pool_size(), 100 * cpu / (t_gen * qw_pool_size()));
     }

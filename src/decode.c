@@ -6,6 +6,7 @@
 // draft residuals; the next round overwrites them with the true ones before anything reads them.
 #include <math.h>
 #include "decode.h"
+#include "kernels.h"
 #include "platform.h"
 
 #define MAXR 8   // QW_REC_T in model.c: tokens per checkpointed forward
@@ -89,11 +90,12 @@ int qw_dec_feed(qw_dec *d, const int32_t *toks, int n, int batch) {
     return 0;
 }
 
-static float top1(const float *l, int n, int32_t *arg) {
+// the draft's guess and its probability; overwrites l with exp(l - max) (vector exp: a libm exp per
+// vocabulary entry cost ~5 ms per draft with MinGW)
+static float top1(float *l, int n, int32_t *arg) {
     int best = 0;
     for (int i = 1; i < n; i++) if (l[i] > l[best]) best = i;
-    double sum = 0;
-    for (int i = 0; i < n; i++) sum += exp((double) (l[i] - l[best]));
+    const double sum = qw_k.softmax_exp(n, l, l, l[best]);
     *arg = best;
     return (float) (1.0 / sum);
 }
