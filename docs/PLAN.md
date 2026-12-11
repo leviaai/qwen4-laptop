@@ -237,6 +237,9 @@ prefetch from three guess points, matmul task splits, more drafts. The SSD (1.35
 and RAM bandwidth (~23 GB/s in use) are both near their limits; the remaining lever is overlapping the two
 (a token-wavefront schedule), a larger change. See docs/PROGRESS.md "Overnight speed work".
 
+**Next (11 Dec, late):** docs/PERF_PLAN.md is the detailed plan for the rest of this step: what was
+checked and dropped, the order, the gates, time and expected speed.
+
 **Exit:** the v1 speed bar is met on the laptop, or the gap is measured and written down in the README.
 
 ## Step 7. More machines

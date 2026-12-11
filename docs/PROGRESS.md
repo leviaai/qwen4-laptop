@@ -424,6 +424,28 @@ baseline, which drifted 3.2-5.8 tok/s with what else ran, so only side-by-side p
   a browser open, and whether the other programs stay responsive); the `<|im_end|>` that `run` prints after
   its answer (chat hides it).
 
+**Quick fixes and the speed plan (11 Dec, late; branch `perf-rc4` from `windows-port`).**
+- Two outside prompts listing speedups and bugs were checked against the code. About a third was already
+  done (vector exp for the draft confidence, embeddings through a file mapping, slots per blob size,
+  vector sigmoid, `qw_mkdirs`), several items save under 1 ms per pass, and two of the owner's ideas
+  needed correcting (doctor and the MTP disk cutoff, below). The result is docs/PERF_PLAN.md: steps,
+  gates, time (~18-22 working days) and expected speed (8G bench 6.0-6.3 -> ~6.8-7.6 tok/s; prompt
+  ~1.6-2.2x). **10 tok/s at 8G is not reachable on this laptop** without fewer bytes per token or more
+  RAM: the oracle overlap test topped out at 7.0-7.1.
+- Fixed (d4449b5): expert cache leaks on close and a stats race with the I/O threads (TSan), MoE work
+  area moved into the context, loader cleanup on failure, the draft copy freed, the output matrix skipped
+  for prompt batches whose logits are dropped, Ctrl-C between prompt batches (chat keeps the part read),
+  `run` no longer prints `<|im_end|>`.
+- **tests/mtp_equal.sh had stopped testing anything:** its "off" run passed no flag, and MTP has been on
+  by default since the tuner, so it compared MTP on with MTP on. Now `--no-mtp` vs `--mtp-max 3`, and
+  `QWEN4=./qwen4.exe` works: 7/7 identical on the laptop.
+- doctor vs the engine: chat does not refuse with an automatic budget (it raises it and warns since the
+  10 Dec fix); doctor's plan line is still a fixed guess (backbone + 1.5 GB). Sharing the engine's exact
+  sum needs the buffer total without allocating: PERF_PLAN step 1.
+- MTP and disk speed: this laptop reads 1.2-1.3 GB/s (doctor) and MTP is faster here (5.22 tok/s off,
+  5.5-5.76 on, 8G), so the proposed "off below 1.5 GB/s" would slow it down; the -17/-31% rows were a
+  16-core server throttled to 1 GB/s. Recommended cutoff 1.0 GB/s, only when the tuner has not measured.
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;
