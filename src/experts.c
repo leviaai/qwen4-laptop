@@ -7,6 +7,10 @@
 //    unless its count is higher, froze the cache: replayed on a recorded 1000-token trace it gave 80.6%
 //    hits against 82.6% without it; Belady's optimum is 88.4%. Prefetches still follow that rule.)
 //  - the transient ring holds misses that find every slot pinned, and prefill streaming.
+//  - warm start (qw_experts_warm) preloads the last run's hot experts with a count of 0: they are free hits
+//    if the new text uses them, and the first to go if it does not. Restoring the saved counts kept a
+//    previous topic's experts in the cache while the new ones evicted each other: after a chat, the bench
+//    ran at 64% hits and 4.6-4.7 tok/s against 80% and 6.0-6.3 (laptop, 8G; PROGRESS.md, 11 Dec).
 //  - experts used by the current layer are pinned until qw_experts_release().
 //  - one blob (gate|up|down) is one direct read.
 //  - slots come in size classes, one per distinct blob size (layers mix quant types: 1.75 to 2.2 MB
@@ -461,7 +465,8 @@ int qw_experts_warm(qw_experts *x, const char *path) {
         int k; float cnt;
         if (fread(&k, 4, 1, f) != 1 || fread(&cnt, 4, 1, f) != 1) break;
         if (k < 0 || k >= nkeys) continue;
-        x->count[k] = cnt;
+        (void) cnt;   // saved counts are not restored: see the header
+        x->count[k] = 0.0f;
         keys[m++] = k;
     }
     // ascending key = ascending file offset: one sequential sweep through experts.bin

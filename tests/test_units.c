@@ -393,7 +393,25 @@ static void test_experts(void) {
     st = qw_experts_get_stats(y);
     CHECK(st.misses == 0 && (int) st.hits == saved, "after warm start: hits %llu misses %llu", (unsigned long long) st.hits, (unsigned long long) st.misses);
     qw_experts_close(y);
-    printf("  bypass ring, warm-start save and reload: %s\n", OK());
+    // a warm start must not pin the last run's experts: experts the new run uses once each replace
+    // all the warmed ones that it does not use (the saved counts are high; the new ones are used once)
+    qw_experts *xw = open_experts(8, 0);
+    CHECK(qw_experts_warm(xw, hot) == saved, "second warm start");
+    for (int l = 0; l < XL; l++) for (int i = 0; i < XE; i++)   // let the warm loads finish (try() counts nothing)
+        if (qw_experts_cached(xw, l, i)) while (!qw_experts_try(xw, l, i)) {}
+    int fresh[8], nf = 0;
+    for (int i = 0; i < XE && nf < 8; i++) if (!qw_experts_cached(xw, 0, i)) fresh[nf++] = i;
+    CHECK(nf == 8, "8 uncached experts on layer 0 (found %d)", nf);
+    for (int i = 0; i < nf; i++) {
+        qw_experts_request(xw, 0, &fresh[i], 1);
+        CHECK(blob_ok(qw_experts_get(xw, 0, fresh[i]), 0, fresh[i]), "fresh blob content");
+        qw_experts_release(xw, 0);
+    }
+    int kept = 0;
+    for (int i = 0; i < nf; i++) kept += qw_experts_cached(xw, 0, fresh[i]);
+    CHECK(kept == nf, "after a warm start, %d of %d newly used experts stayed cached", kept, nf);
+    qw_experts_close(xw);
+    printf("  bypass ring, warm-start save and reload (warmed experts do not crowd out new ones): %s\n", OK());
 
     // --io-limit sleeps: 12 blobs at 24 blobs/s take ~0.5 s of wall time and almost no CPU time
     qw_experts *z = open_experts(16, 24.0 * XBLOB);
