@@ -364,6 +364,9 @@ processing and the SSD wait are the two remaining big costs (step 6).
   automatic budget (8.2 GB of 10.3 GB free) 6.01; 10G 6.70 (hit 87.2%, 68 MB/token). 1000 greedy tokens of
   the essay prompt at 8G: e28f1a6 5.27 tok/s, 39fa046 **5.79** (+10%: long generations draft more, so the
   cheaper draft head pays more).
+- **Max 4 drafts at confidence 0.8, on more prompts** (1000 greedy essay tokens; 400 tokens of prompt 09,
+  Chinese; two rounds each): essay 5.79/5.77 against default 5.86/5.75 tok/s, Chinese 5.86/5.22 against
+  5.93/5.33. Fewer tokens per pass (1.76 against 1.88-1.91) cancel the cheaper passes. Defaults stay (3, 0.65).
 
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
