@@ -358,6 +358,12 @@ processing and the SSD wait are the two remaining big costs (step 6).
   mean KLD 0.026268, p99 0.287390, same-top 93.36%, perplexity 6.4884): neither change touches the main
   model's arithmetic. 53 min with the display awake, against 93 min for the run that crossed screen-off
   standby.
+- **Final rows (bench/results.csv, 06:44-06:57; the commit column says 13ed97f, the docs commit on top of
+  39fa046; "before" rows ran the e28f1a6 exe):** 8G pairs before/after 6.03/6.15 and 5.93/6.11 tok/s
+  (hit 78.7 -> 79.0%, SSD 112.9 -> 112.2 MB/token: the embedding RAM and the draft copy nearly cancel at 8G);
+  automatic budget (8.2 GB of 10.3 GB free) 6.01; 10G 6.70 (hit 87.2%, 68 MB/token). 1000 greedy tokens of
+  the essay prompt at 8G: e28f1a6 5.27 tok/s, 39fa046 **5.79** (+10%: long generations draft more, so the
+  cheaper draft head pays more).
 
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1

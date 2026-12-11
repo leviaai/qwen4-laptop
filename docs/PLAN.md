@@ -220,6 +220,14 @@ an 8 GB machine. Likely candidates:
 
 Each change needs check-full to pass and benchmark rows before it is merged.
 
+**Status (11 Dec, overnight):** done and checked (check-full PASS on 39fa046): 512-token prompt batches,
+vector exp for the draft confidence, cache without the admission rule, AVX-VNNI for Q8_0, token embeddings
+through a file mapping, an IQ4_NL copy of the output matrix for MTP drafts. Laptop, 8G: 6.1-6.2 tok/s
+(1000 tokens: 5.27 -> 5.79 tok/s against e28f1a6), 10G: 6.7; llama.cpp 3.2-3.5. Measured and dropped:
+prefetch from three guess points, matmul task splits, more drafts. The SSD (1.35 GB/s at any queue depth)
+and RAM bandwidth (~23 GB/s in use) are both near their limits; the remaining lever is overlapping the two
+(a token-wavefront schedule), a larger change. See docs/PROGRESS.md "Overnight speed work".
+
 **Exit:** the v1 speed bar is met on the laptop, or the gap is measured and written down in the README.
 
 ## Step 7. More machines

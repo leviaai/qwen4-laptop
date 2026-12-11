@@ -88,7 +88,25 @@ Each qwen4 row is one run.
 These are server numbers. A server has much more memory bandwidth than a laptop, and this server's disk
 read 5.2 GB/s in `fio`, faster than the drive is rated for. The host may cache reads, so the uncapped 8G and 16G
 rows may be optimistic. The capped rows are not affected.
-Measurements on real 8 GB and 16 GB laptops are still to come.
+
+On a laptop (ASUS Vivobook 16: Intel Core i5-1335U, 2 performance + 8 efficiency cores, 15.6 GB RAM, Micron
+2400 NVMe reading 1.3-1.4 GB/s; Windows 11, on the charger, 8 threads), 11 Dec, same bench prompt
+(~500 tokens, then 256 greedy tokens):
+
+| Setup | Prompt tok/s | Generation tok/s | Expert cache hit | SSD MB/token |
+|---|---|---|---|---|
+| llama.cpp, model memory-mapped (10 Dec) | 4.8-6.6 | 3.2-3.5 | – | – |
+| qwen4, automatic budget (8.2 GB with 10 GB free) | 18.0 | 6.0 | 77.1% | 122 |
+| qwen4, `--ram-budget 8G` | 18.0-18.3 | 6.1-6.2 | 79.0% | 112 |
+| qwen4, `--ram-budget 10G` | 18.1 | 6.7 | 87.2% | 68 |
+| qwen4, `--ram-budget 8G`, 1000 greedy tokens of an essay | – | 5.8 | 84.0% | 94 |
+
+- About 1.8x llama.cpp's generation speed on the same laptop, and 3x its prompt speed.
+- Closing other programs is the biggest free speed-up: every GB of budget goes to the expert cache (8G -> 10G: +10%).
+- On this laptop the SSD (~1.35 GB/s) and the RAM bandwidth are both near their limits; see docs/PROGRESS.md.
+- Windows caps this laptop's CPU at about 1 GHz while the screen is off, which halves the speed. Leave the screen
+  on (any brightness) for long unattended runs.
+- Measurements on an 8 GB laptop are still to come.
 - Generation is faster than llama.cpp: +6% without MTP, +38% with it.
 - Prompt processing is about 25% slower than llama.cpp; a faster prompt path is planned.
 - MTP drafts that are rejected still pull in their experts: the cache hit rate falls (82.5% -> 74.0% at 8G) and
