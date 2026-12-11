@@ -368,6 +368,26 @@ processing and the SSD wait are the two remaining big costs (step 6).
   Chinese; two rounds each): essay 5.79/5.77 against default 5.86/5.75 tok/s, Chinese 5.86/5.22 against
   5.93/5.33. Fewer tokens per pass (1.76 against 1.88-1.91) cancel the cheaper passes. Defaults stay (3, 0.65).
 
+**Oracle prefetch: how much earlier SSD reads could give (11 Dec, laptop, 8G, 400 greedy tokens of the essay
+prompt, MTP 3).** One run recorded every MoE call's expert ids; replays of the same run (identical output)
+prefetched the true experts of the next MoE call. Throwaway code (not committed); runs alternated with a
+baseline, which drifted 3.2-5.8 tok/s with what else ran, so only side-by-side pairs count:
+- **Perfect guesses, issued when layer L is routed, for layer L+1: +20-25%** (7.00-7.11 tok/s against
+  5.68-5.84; expert hit 84 -> 99.8%, SSD 95 MB/token, the same bytes read earlier). Two layers ahead: +8%
+  (6.27-6.29; 133 MB/token, the early loads push out experts still needed).
+- The cache must let them in: with today's rule (a prefetch only replaces a less-used expert) the same perfect
+  guesses gained nothing measurable (hit 87%).
+- **Perfect guesses issued late** (end of layer L, the earliest point where last night's best guess B can be
+  made): **+8%** (6.31 against 5.84).
+- **Imperfect guesses lose:** 60% of the true experts plus 3 wrong per call 5.12 tok/s (SSD 236 MB/token);
+  40% plus 5 wrong 4.18 (327 MB/token); 60% plus 4 wrong, issued late, 4.64 (279 MB/token). Each wrong
+  guess is a full 1.75 MB read on an SSD that is already the bottleneck.
+- **Conclusion:** the ceiling is +20%, and it needs guesses that are early (a whole layer ahead), nearly
+  always right, and let into the cache. Last night's best guess named 45% of the misses in its first 3, so
+  about 2 of every 3 guesses were wrong, and it is only available late. Not worth building now; revisit only
+  with a much more precise predictor (e.g. one trained on recorded traces).
+- **Defender:** real-time protection was on, with no exclusion, for every laptop run (overnight and these).
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;

@@ -224,10 +224,11 @@ static size_t model_bytes(const char *dir) {
 
 // Without --ram-budget: keep everything memory-mapped when the whole model fits in free RAM with room
 // to spare, otherwise stream experts and n-gram rows from the SSD within what is free, minus a margin:
-// 1 GB on Linux, 2 GB on Windows, whose desktop and memory compression move "free" around more (SPEC.md).
+// 1 GB on Linux, 1.5 GB on Windows, whose desktop and memory compression move "free" around more. Windows
+// was 2 GB; each GB of expert cache is worth ~5% speed on a laptop (PROGRESS.md, 11 Dec).
 static size_t auto_budget(const char *dir) {
 #ifdef _WIN32
-    const size_t margin = 2ull << 30;
+    const size_t margin = 3ull << 29;   // 1.5 GB
 #else
     const size_t margin = 1ull << 30;
 #endif

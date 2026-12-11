@@ -170,7 +170,7 @@ On first run the engine spends about 30–60 seconds measuring the machine, then
 | Setting | How it is chosen |
 |---|---|
 | Math threads and core placement | Times a fixed matrix workload at several thread counts; on Intel hybrid CPUs, compares performance cores only against performance + efficiency cores |
-| Expert cache size | Free RAM minus backbone, state, KV cache and a safety margin (1 GB on Linux, 2 GB on Windows) |
+| Expert cache size | Free RAM minus backbone, state, KV cache and a safety margin (1 GB on Linux, 1.5 GB on Windows; was 2 GB) |
 | I/O threads and queue depth | Random 1–2 MB direct reads from experts.bin at several queue depths; keeps the smallest depth within 5% of the best |
 | Prefetch | On only if a short generation run is faster with it |
 | Tile sizes for prompt processing | Tries a few candidates sized to the L2 cache |

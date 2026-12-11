@@ -78,7 +78,7 @@ tested on the laptop. The MTP and prefetch half runs only with the model, so ste
 `src/tuner.c`. It runs on first start or with `--retune`, and writes `tune.json` in the data folder. It chooses:
 - **Math threads:** times a fixed matrix workload at several thread counts. On hybrid CPUs it compares
   performance cores alone against all cores.
-- **Expert cache size:** free RAM minus everything else and a margin (1 GB on Linux, 2 GB on Windows).
+- **Expert cache size:** free RAM minus everything else and a margin (1 GB on Linux, 1.5 GB on Windows, down from 2 GB on 11 Dec).
 - **MTP draft length (0-3):** a short generation run at each setting. MTP costs speed on slow disks: at 1 GB/s,
   3 drafts were 17% slower than none.
 - **Prefetch:** on only if a short run is faster with it.
