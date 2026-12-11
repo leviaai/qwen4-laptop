@@ -316,6 +316,49 @@ processing and the SSD wait are the two remaining big costs (step 6).
   optimum 88.4%. Filling free slots during the prompt adds 0.2-0.5 pt. The spec's rule "a cold expert can
   never evict a frequently used one" froze the cache and was dropped for requests (prefetches keep it).
 
+**Overnight speed work (11 Dec, laptop, 8G, MTP 3, bench prompt; runs rotated A/B/C... to beat heat drift):**
+
+- **Screen-off Modern Standby caps this laptop's CPU at ~1 GHz** even when the system is kept awake
+  (`ES_SYSTEM_REQUIRED`): every run between 02:46 and 03:48 was 2x slow (perf counter 77% of the 1.3 GHz
+  base, against ~250% with the display on). The System log shows "entering Modern Standby" when the screen
+  timed out. Unattended benchmarks need `ES_DISPLAY_REQUIRED` too (brightness can be 0). The engine already
+  opts out of EcoQoS; this cap is the platform's, not the process's. Users chatting have the screen on.
+- **Where a pass goes** (600 greedy tokens, 318 passes, 336 ms each): SSD wait ~106 ms, output matrix
+  (verify once + each draft) ~60, DeltaNet 64 (in-proj 35), experts in RAM 55, attention 20, hc mixers 19.
+  Weight traffic runs at ~23 GB/s, close to this laptop's RAM bandwidth, so faster arithmetic gains little.
+- **The SSD is already at its ceiling with the engine's reads:** unbuffered random reads of experts.bin,
+  4 s each: 1792 KB blocks 1.30-1.37 GB/s at 2 to 32 in flight; 1 MB 1.24-1.26; 512 KB 1.07-1.08;
+  256 KB 0.84-0.89. Splitting blobs into smaller reads or adding I/O threads cannot help.
+- **So the remaining lever is overlap** (SSD ~75 ms/token and RAM ~92 ms/token are paid one after the other
+  today, ~6 tok/s; perfectly overlapped ~10). Prefetch guesses were measured for accuracy (of 12,233
+  misses, how many the first 3/6/10/20 uncached candidates named):
+
+  | guess point | 3 | 6 | 10 | 20 |
+  |---|---|---|---|---|
+  | A: next layer's router on this layer's FFN input (today's `--prefetch`) | 29% | 40% | 45% | 47% |
+  | B: end of this layer, through the next layer's FFN mixer (misses only its attention) | 45% | 60% | 68% | 71% |
+  | C: like B, two layers ahead | 31% | 44% | 51% | 54% |
+
+  Speed (rotated pairs): base 6.13-6.20 tok/s; A with the admission rule +0 (noise); B, 3 guesses without
+  admission: hit 80.5 -> 88.3%, wait 55 -> 39 ms/token, but 6.19-6.24 tok/s (the extra mixer + router per
+  layer and the extra reads eat the gain); every C combination slower (5.2-5.8: 24-29% of its reads used).
+  None kept. A token-wavefront schedule (token 0 runs layer L+1 while tokens 1-3 wait for their experts)
+  is the structural way to overlap; not attempted.
+- **Matmul task split 2/8/16 per thread against 4:** inside the noise. Kept 4.
+- **Token embeddings through a file mapping:** +350 MB for the expert cache; hit 78.7 -> 80.5%, SSD
+  112.9 -> 103.7 MB/token (deterministic on the greedy bench). Kept.
+- **IQ4_NL copy of the output matrix for MTP drafts** (286 MB; the verify pass keeps the Q8_0 original, so
+  output is unchanged): draft 56 -> 41 ms per pass, the same drafts accepted (83.3%), but the cache gives
+  up 286 MB (hit 80.5 -> 79.0%, SSD +8%): 6.17 -> 6.24 tok/s in 3 of 3 pairs at 8G. Larger budgets gain
+  more (the RAM costs relatively less). Kept, on whenever MTP is.
+- **Drafts with the cheaper head:** max 4 / 5 at confidence 0.65 slower (6.0-6.1), confidence 0.5 slower
+  (5.8); max 4 at confidence 0.8 6.34-6.35 against 6.23-6.28 (fewer wasted drafts, SSD 108.9 MB/token).
+  One prompt only, so defaults kept; a candidate for the tuner.
+- **check-full on 39fa046 (laptop, Windows): PASS**, every figure identical to b0bb24e's run (teacher 96.77%,
+  mean KLD 0.026268, p99 0.287390, same-top 93.36%, perplexity 6.4884): neither change touches the main
+  model's arithmetic. 53 min with the display awake, against 93 min for the run that crossed screen-off
+  standby.
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;
