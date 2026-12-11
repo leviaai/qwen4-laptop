@@ -291,6 +291,31 @@ measured: 60 s at 8G on this laptop (was 8-9 minutes). It picked MTP 3, which ma
 **Still slow:** time to first token is ~32 s for the 494-token bench prompt (15.8 tok/s). Prompt
 processing and the SSD wait are the two remaining big costs (step 6).
 
+**More speed work (11 Dec, back-to-back A/B pairs against the previous exe, 8G, MTP 3):**
+
+| change | before | after |
+|---|---|---|
+| prompt batches of 512 tokens (was 256): a 494-token prompt read most experts twice | TTFT 31.0 / 33.3 s, prompt SSD 54 MB/tok | TTFT 28.3 / 28.9 s, 31 MB/tok; generation unchanged |
+| draft confidence (`top1`) with the vector exp: a libm `exp` per vocabulary entry (248k) per draft | 5.38 / 5.50 tok/s | 5.69 / 5.79 |
+| expert cache: a miss always takes the coldest slot (no admission rule), ageing every 64 tokens | 5.78 / 5.79 tok/s, 119 MB/tok; 1000 tokens: 4.86 tok/s, 108 GB read | 5.88 / 5.88, 113 MB/tok; 1000 tokens: **5.26**, 102 GB |
+
+- **Prompt time is now mostly compute:** with half the SSD reads, TTFT fell only 12%. Profile of the 494-token
+  prompt: MoE 22 ms/token (expert math 13), DeltaNet 17 (in-proj 9.3), hc mixer 5.7, attention 4.2. The
+  matmuls already reuse each weight row for 4 tokens; a better integer kernel (AVX-VNNI on this CPU) is the
+  lever there.
+- **The MTP draft head was not in the profile:** each draft computes all 248k logits from the 508 MB Q8_0
+  output matrix at ~20 GB/s, about 25 ms. `-v` now times it and prints draft and verify time per pass
+  (1000 tokens: draft 58 ms, verify 296 ms per pass). Drafting over a vocabulary prefix would save at most
+  ~5% and costs acceptance in Chinese, Japanese, Russian and Arabic (ids above 131072 are 3-64% of their
+  generated tokens), so it was not done.
+- **2 against 3 drafts, confidence 0.8 against 0.65:** inside the noise (5.31-5.79 tok/s); defaults kept.
+  The first run of every series is the slowest; only later runs compare.
+- **Cache policy, measured offline:** a recorded request trace (1000 greedy tokens, essay prompt, 57 slots
+  per layer) replayed against policies: current 80.6% hits, without the admission rule 82.3%, plus ageing
+  every 64 tokens 82.6%, decaying counts (any half-life 16-128 passes) 82.3-82.4%, LRU 78.7%, Belady's
+  optimum 88.4%. Filling free slots during the prompt adds 0.2-0.5 pt. The spec's rule "a cold expert can
+  never evict a frequently used one" froze the cache and was dropped for requests (prefetches keep it).
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;
