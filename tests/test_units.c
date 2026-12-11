@@ -304,11 +304,49 @@ static qw_experts *open_experts(int n_cached, double io_limit) {
     return qw_experts_open(&xm, p);
 }
 
+// reads the stats in a loop while the I/O threads load blobs (TSan: the byte count races without the lock)
+static qw_experts *stats_x;
+static _Atomic int stats_stop;
+static void stats_reader(void *arg) {
+    (void) arg;
+    uint64_t sink = 0;
+    while (!stats_stop) sink += qw_experts_get_stats(stats_x).bytes_read;
+    (void) sink;
+}
+
+// opening and closing a cache gives back everything it took (budget accounting), and reading the stats
+// from another thread while experts load is safe
+static void test_experts_lifetime(void) {
+    printf("expert cache lifetime\n");
+    section_start = failures;
+    make_expert_model();
+    const size_t a0 = qw_allocated_bytes();
+    qw_experts *x = open_experts(8, 0);
+    CHECK(qw_allocated_bytes() > a0, "the cache counts its slot memory");
+    stats_x = x;
+    stats_stop = 0;
+    qw_thread *rd = qw_thread_start(stats_reader, NULL);
+    for (int it = 0; it < 40; it++) {
+        int ids[4];
+        for (int i = 0; i < 4; i++) ids[i] = (it * 4 + i) % XE;
+        const int l = it % XL;
+        qw_experts_request(x, l, ids, 4);
+        for (int i = 0; i < 4; i++) CHECK(blob_ok(qw_experts_get(x, l, ids[i]), l, ids[i]), "blob content");
+        qw_experts_release(x, l);
+        if (it % 10 == 9) qw_experts_reset_stats(x);
+    }
+    stats_stop = 1;
+    qw_thread_join(rd);
+    qw_experts_close(x);
+    CHECK(qw_allocated_bytes() == a0, "after close %zu bytes still counted (want %zu)", qw_allocated_bytes(), a0);
+    printf("  close gives back all memory, stats readable during loads: %s\n", OK());
+}
+
 static void test_experts(void) {
     printf("expert cache\n");
     section_start = failures;
     make_expert_model();
-    CHECK(qw_experts_ring_bytes(&xm) == 48u * XBLOB + 4096u, "ring bytes %zu", qw_experts_ring_bytes(&xm));
+    CHECK(qw_experts_ring_bytes(&xm) == 48u * XBLOB, "ring bytes %zu", qw_experts_ring_bytes(&xm));
 
     qw_experts *x = open_experts(8, 0);
     // repeats inside one request (an MTP verify) count once: 3 distinct misses, no hits
@@ -796,6 +834,7 @@ int main(int argc, char **argv) {
     test_sampler();
     test_chat_format();
     test_json();
+    test_experts_lifetime();
     test_experts();
     test_ngram();
     test_tuner();

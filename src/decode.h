@@ -28,7 +28,10 @@ typedef struct qw_dec qw_dec;
 qw_dec *qw_dec_new(qw_ctx *c, qw_model *m, int mtp_max, float mtp_conf, float *logits);
 void qw_dec_free(qw_dec *d);
 // Run tokens through the model (prompt or a turn), batch tokens per forward. The last token's logits
-// are kept for the next qw_dec_next.
+// are kept for the next qw_dec_next. Returns 0, a negative error, or QW_DEC_INTERRUPTED when Ctrl-C
+// (qw_interrupted) stopped it between two batches: the batches already run stay in the context, and
+// the logits are not those of a finished prompt (feed more, or reset, before qw_dec_next).
+#define QW_DEC_INTERRUPTED 1
 int qw_dec_feed(qw_dec *d, const int32_t *toks, int n, int batch);
 // Sample the next tokens: writes 1 .. mtp_max+2 tokens to out (never more than max; size out for
 // QW_DEC_MAX_OUT) and returns how many.

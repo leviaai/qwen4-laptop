@@ -61,10 +61,12 @@ typedef struct qw_mutex qw_mutex;
 qw_mutex *qw_mutex_new(void);
 void qw_mutex_lock(qw_mutex *m);
 void qw_mutex_unlock(qw_mutex *m);
+void qw_mutex_free(qw_mutex *m);   // NULL is fine; no thread may hold or wait on it
 typedef struct qw_cond qw_cond;
 qw_cond *qw_cond_new(void);
 void qw_cond_wait(qw_cond *c, qw_mutex *m);
 void qw_cond_broadcast(qw_cond *c);
+void qw_cond_free(qw_cond *c);     // NULL is fine; no thread may wait on it
 
 int qw_cpu_count(void);            // logical CPUs in the affinity mask
 int qw_cpu_physical_count(void);   // physical cores in the affinity mask (default thread count)

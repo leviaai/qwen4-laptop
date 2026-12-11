@@ -364,6 +364,8 @@ void qw_mutex_unlock(qw_mutex *m) { pthread_mutex_unlock(&m->m); }
 qw_cond *qw_cond_new(void) { qw_cond *c = malloc(sizeof *c); pthread_cond_init(&c->c, NULL); return c; }
 void qw_cond_wait(qw_cond *c, qw_mutex *m) { pthread_cond_wait(&c->c, &m->m); }
 void qw_cond_broadcast(qw_cond *c) { pthread_cond_broadcast(&c->c); }
+void qw_mutex_free(qw_mutex *m) { if (m) { pthread_mutex_destroy(&m->m); free(m); } }
+void qw_cond_free(qw_cond *c) { if (c) { pthread_cond_destroy(&c->c); free(c); } }
 
 // Worker pool. Workers spin briefly on the job generation, then sleep on a condition variable.
 static struct {

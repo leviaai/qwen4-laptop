@@ -253,7 +253,7 @@ static double tune_run(engine *e, qw_sampler *smp, const int32_t *toks, int n, i
     qw_dec_set_mtp(e->dec, k);
     qw_ctx_set_prefetch(e->ctx, prefetch);
     const int off = n > SLICE ? (slice * SLICE) % (n - SLICE) : 0;
-    if (qw_dec_feed(e->dec, toks + off, QW_MIN(SLICE, n), batch)) QW_DIE("forward failed");
+    if (qw_dec_feed(e->dec, toks + off, QW_MIN(SLICE, n), batch) < 0) QW_DIE("forward failed");
     const double t0 = qw_time();
     int ng = 0;
     while (ng < GEN) {
@@ -520,6 +520,7 @@ static void prefill(engine *e, const opts *o, const int32_t *toks, int n, int du
                 if (qw_mkdirs(o->dump_dir)) QW_DIE("cannot create %s", o->dump_dir);
                 snprintf(path, sizeof path, "%s/argmax.i32", o->dump_dir);
                 FILE *f = fopen(path, "wb"); fwrite(am, 4, (size_t) n_am, f); fclose(f);
+                free(am); am = NULL; n_am = 0;
                 snprintf(path, sizeof path, "%s/logits_last.f32", o->dump_dir);
                 f = fopen(path, "wb"); fwrite(e->logits + (size_t) (m - 1) * e->m.hp.n_vocab, 4, (size_t) e->m.hp.n_vocab, f); fclose(f);
                 // keep only the last position's logits at the front for generation
@@ -628,7 +629,11 @@ static int cmd_run(const opts *o) {
     for (int i = 0; i < n; i++) qw_sampler_accept(smp, toks[i]);
     double t0 = qw_time();
     if (o->dump_dir || o->teacher) prefill(&e, o, toks, n, o->dump_dir != NULL);
-    else if (qw_dec_feed(e.dec, toks, n, o->batch)) QW_DIE("forward failed");
+    else {
+        // Ctrl-C while a long prompt is read stops it (generation below then does not start)
+        qw_interrupt_install();
+        if (qw_dec_feed(e.dec, toks, n, o->batch) < 0) QW_DIE("forward failed");
+    }
     double t_prompt = qw_time() - t0;
     if (o->verbose) {
         fprintf(stderr, "prompt: %d tokens in %.2fs = %.1f tok/s\n", n, t_prompt, n / t_prompt);
@@ -677,8 +682,8 @@ static int cmd_run(const opts *o) {
         if (!ng) ttft = t_prompt + qw_time() - t0;
         for (int i = 0; i < k; i++) {
             gen[ng++] = buf[i];
+            if (is_stop(&e, buf[i])) { stopped = 1; break; }   // counted and saved, not printed (as in chat)
             if (!o->no_stream) print_token(&e, buf[i]);
-            if (is_stop(&e, buf[i])) stopped = 1;
         }
     }
     double t_gen = qw_time() - t0;
@@ -765,9 +770,17 @@ static int cmd_chat(const opts *o) {
         if (qw_ctx_pos(e.ctx) + n + 64 > o->ctx) { fprintf(stderr, "[context full: /reset]\n"); free(toks); continue; }
         double t0 = qw_time();
         for (int i = 0; i < n; i++) qw_sampler_accept(smp, toks[i]);
-        if (qw_dec_feed(e.dec, toks, n, o->batch)) QW_DIE("forward failed");
+        const int frc = qw_dec_feed(e.dec, toks, n, o->batch);
+        if (frc < 0) QW_DIE("forward failed");
         double tp = qw_time() - t0;
         free(toks);
+        if (frc == QW_DEC_INTERRUPTED) {
+            // the part read so far stays in the conversation; the next turn closes it like a cut answer
+            fprintf(stderr, "[stopped reading the message: the part read so far stays in the conversation; /reset clears it]\n");
+            qw_interrupt_clear();
+            cut = 1;
+            continue;
+        }
         qw_experts_reset_stats(e.m.experts);
         qw_dec_reset_stats(e.dec);
         int ng = 0, stopped = 0;
@@ -815,7 +828,7 @@ static int cmd_bench(const opts *o_in) {
     qw_experts_reset_stats(e.m.experts);
     qw_experts_stats xs0 = qw_experts_get_stats(e.m.experts);
     double t0 = qw_time();
-    if (qw_dec_feed(e.dec, toks, n_prompt, o.batch)) QW_DIE("forward failed");
+    if (qw_dec_feed(e.dec, toks, n_prompt, o.batch) < 0) QW_DIE("forward failed");
     double tp = qw_time() - t0;
     xs0 = qw_experts_get_stats(e.m.experts);
     qw_experts_reset_stats(e.m.experts);

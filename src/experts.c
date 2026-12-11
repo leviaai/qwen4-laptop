@@ -58,6 +58,7 @@ struct qw_experts {
     int transient_next;
     int *pinned[QW_MAX_LAYERS];        // keys pinned per layer
     int n_pinned[QW_MAX_LAYERS];
+    int pin_cap;                       // entries in each pinned list
     uint64_t uses_since_age;
     // io
     qw_mutex *mu;
@@ -117,8 +118,8 @@ static size_t blob_max_of(const qw_model *m) {
     return b;
 }
 
-// the bypass ring plus the alignment slack of the slot memory: what direct mode needs besides cache_bytes
-size_t qw_experts_ring_bytes(const qw_model *m) { return (size_t) TRANSIENT_SLOTS * blob_max_of(m) + 4096; }
+// the bypass ring: what direct mode needs besides cache_bytes
+size_t qw_experts_ring_bytes(const qw_model *m) { return (size_t) TRANSIENT_SLOTS * blob_max_of(m); }
 
 qw_experts *qw_experts_open(qw_model *m, qw_experts_params p) {
     qw_experts *x = calloc(1, sizeof *x);
@@ -170,16 +171,18 @@ qw_experts *qw_experts_open(qw_model *m, qw_experts_params p) {
     for (int c = 0; c < x->n_cls; c++)
         for (int s = x->cls_first[c]; s < x->cls_first[c + 1]; s++) { x->slot_off[s] = off; off += cls_size[c]; }
     for (int s = x->n_cached; s < x->n_slots; s++) { x->slot_off[s] = off; off += x->blob_max; }   // the ring takes any blob
-    // slot memory must be 4 KB aligned for O_DIRECT (every class size is a 4 KB multiple)
-    uint8_t *raw = qw_alloc(off + 4096);
-    x->mem = (uint8_t *) (((uintptr_t) raw + 4095) & ~(uintptr_t) 4095);
+    // slot memory must be 4 KB aligned for O_DIRECT (every class size is a 4 KB multiple): qw_alloc is
+    x->mem = qw_alloc(off);
+    QW_ASSERT(((uintptr_t) x->mem & 4095) == 0);
     x->slots = calloc((size_t) x->n_slots, sizeof(slot));
     for (int s = 0; s < x->n_slots; s++) { x->slots[s].key = -1; x->slots[s].transient = s >= x->n_cached; }
     const int nkeys = x->n_layers * x->n_expert;
     x->where = malloc(sizeof(int) * (size_t) nkeys);
     x->count = calloc((size_t) nkeys, sizeof(float));
     for (int k = 0; k < nkeys; k++) x->where[k] = -1;
-    for (int il = 0; il < x->n_layers; il++) x->pinned[il] = malloc(sizeof(int) * (size_t) x->n_expert * 4);
+    // a decode request is at most (QW_STREAM_MIN_T - 1) tokens x n_used experts, each pinned once per use
+    x->pin_cap = x->n_expert * 4;
+    for (int il = 0; il < x->n_layers; il++) x->pinned[il] = malloc(sizeof(int) * (size_t) x->pin_cap);
     x->mu = qw_mutex_new();
     x->cv_job = qw_cond_new();
     x->cv_done = qw_cond_new();
@@ -200,6 +203,12 @@ void qw_experts_close(qw_experts *x) {
         qw_mutex_unlock(x->mu);
         for (int i = 0; i < QW_MAX(1, x->p.io_threads); i++) qw_thread_join(x->io[i]);
         qw_file_close(x->f);
+        qw_free(x->mem);
+        free(x->slots); free(x->slot_off); free(x->where); free(x->count); free(x->io);
+        for (int il = 0; il < x->n_layers; il++) free(x->pinned[il]);
+        qw_mutex_free(x->mu);
+        qw_cond_free(x->cv_job);
+        qw_cond_free(x->cv_done);
     }
     free(x);
 }
@@ -295,6 +304,7 @@ void qw_experts_request(qw_experts *x, int layer, const int *ids, int n) {
             bump(x, s);
         }
         // pinned once per use: release unpins once per entry of the pinned list
+        if (x->n_pinned[layer] >= x->pin_cap) QW_DIE("expert request too large for layer %d (release the layer first)", layer);
         x->slots[s].pins++;
         x->pinned[layer][x->n_pinned[layer]++] = key;
     }
@@ -478,5 +488,18 @@ int qw_experts_warm(qw_experts *x, const char *path) {
     return m;
 }
 
-qw_experts_stats qw_experts_get_stats(qw_experts *x) { return x->st; }
-void qw_experts_reset_stats(qw_experts *x) { int s = x->st.slots; memset(&x->st, 0, sizeof x->st); x->st.slots = s; }
+// the I/O threads update the byte count: read and reset under the lock (mmap mode has neither)
+qw_experts_stats qw_experts_get_stats(qw_experts *x) {
+    if (!x->mu) return x->st;
+    qw_mutex_lock(x->mu);
+    const qw_experts_stats st = x->st;
+    qw_mutex_unlock(x->mu);
+    return st;
+}
+void qw_experts_reset_stats(qw_experts *x) {
+    if (x->mu) qw_mutex_lock(x->mu);
+    const int s = x->st.slots;
+    memset(&x->st, 0, sizeof x->st);
+    x->st.slots = s;
+    if (x->mu) qw_mutex_unlock(x->mu);
+}

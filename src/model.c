@@ -80,7 +80,10 @@ struct qw_ctx {
     qw_rec rec;
     int ckpt, ckpt_pos, ckpt_T;   // a checkpoint is open; position and tokens of the checkpointed forward
     int prefetch;                 // predict and start reading the next layer's experts
+    struct moe_job *moe;          // MoE work area (grouping and waves), one per context
 };
+
+static size_t moe_job_bytes(void);
 
 static size_t max_qrow;   // bytes of the largest quantized activation row
 
@@ -262,6 +265,7 @@ qw_ctx *qw_ctx_new(qw_model *m, qw_ctx_params p) {
     c->ple_emb = zalloc_f((size_t) B * E);
     c->ple_rows = qw_alloc(sizeof(uint32_t) * (size_t) B * h->ple_heads);
     c->hout = zalloc_f((size_t) B * H);
+    c->moe = qw_alloc(moe_job_bytes());
     if (p.spec) {
         c->mtp_in = zalloc_f((size_t) B * h->hc * 2 * E);
         c->rec.qkv = zalloc_f((size_t) h->n_layer * QW_REC_T * conv_ch);
@@ -283,7 +287,7 @@ void qw_ctx_free(qw_ctx *c) {
     void *bufs[] = { c->tokens, c->ple_hist, c->R, c->x, c->o, c->xn, c->g, c->lo, c->big, c->big2, c->small,
                      c->attn_out, c->scores, c->idx_scores, c->sel, c->qscratch, c->logits_tmp, c->moe_h, c->moe_g,
                      c->moe_out, c->moe_q, c->moe_ids, c->moe_w, c->ple_emb, c->ple_rows, c->hout, c->mtp_in,
-                     c->rec.qkv, c->rec.raw, c->rec.bg, c->rec.ple_nrm, c->rec.ple_bak };
+                     c->rec.qkv, c->rec.raw, c->rec.bg, c->rec.ple_nrm, c->rec.ple_bak, c->moe };
     for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) qw_free(bufs[i]);
     qw_free(c);
 }
@@ -785,7 +789,7 @@ static void qsa(qw_ctx *c, int il, int T, int pos0, const float *x, float *o) {
 // and each weight row is applied to all of them while it sits in L1. Every output is still one dot
 // product of the same row and the same activations, so the result does not depend on the grouping.
 #define MOE_MAXA (QW_MAX_BATCH * 8)
-typedef struct {
+typedef struct moe_job {
     qw_ctx *c;
     int il;
     int n_assign;                 // T * n_used
@@ -802,6 +806,8 @@ typedef struct {
     int task_first[MOE_MAXA + 1], chunk[MOE_MAXA];
     int act[MOE_MAXA], vd;        // assignments of the wave for swiglu + quantize
 } moe_job;
+
+static size_t moe_job_bytes(void) { return sizeof(moe_job); }
 
 static void moe_task(void *ctx, int task, int thread) {
     moe_job *j = ctx;
@@ -1086,8 +1092,7 @@ static void moe(qw_ctx *c, int il, int T, const float *x, float *o) {
     run_tasks(moe_tok_task, &mt, T, T);
     TAP("ffn_shexp_gated", il, o, E, T);
 
-    static moe_job job;   // one context per process; too big for the stack
-    moe_job *j = &job;
+    moe_job *j = c->moe;   // too big for the stack
     j->c = c; j->il = il; j->n_assign = T * U;
     QW_ASSERT(j->n_assign <= MOE_MAXA);
     // group assignments by expert, experts in order of first use

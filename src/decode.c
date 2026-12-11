@@ -73,7 +73,8 @@ int qw_dec_feed(qw_dec *d, const int32_t *toks, int n, int batch) {
         const int m = QW_MIN(batch, total - i);
         for (int t = 0; t < m; t++) b[t] = (i + t == 0 && d->has_x) ? d->x : toks[i + t - d->has_x];
         const int p = qw_ctx_pos(d->c);
-        int rc = qw_forward(d->c, b, m, d->L, NULL);
+        // only the last batch's logits are used: the others skip the output matrix (~0.5 GB read)
+        int rc = qw_forward(d->c, b, m, i + m == total ? d->L : NULL, NULL);
         if (rc) return rc;
         if (d->K) {
             // the pending rows now know their next token; then every row of this batch but the last
@@ -85,6 +86,8 @@ int qw_dec_feed(qw_dec *d, const int32_t *toks, int n, int batch) {
             set_pending(d, m - 1, 1, p + m - 1);
         }
         i += m;
+        // a long pasted text can take minutes: Ctrl-C stops between batches (a forward cannot stop midway)
+        if (i < total && qw_interrupted()) { d->has_x = 0; return QW_DEC_INTERRUPTED; }
     }
     d->has_x = 0;
     return 0;

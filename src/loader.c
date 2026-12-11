@@ -176,6 +176,7 @@ int qw_model_load(qw_model *m, const char *dir) {
     int ver = (int) json_int(json_get(m->manifest, "format_version"), -1);
     if (ver != FORMAT_VERSION) {
         fprintf(stderr, "qwen4: model format version %d, this engine reads version %d. Re-download or re-pack the model.\n", ver, FORMAT_VERSION);
+        qw_model_free(m);
         return -1;
     }
     load_hparams(m);
@@ -183,10 +184,11 @@ int qw_model_load(qw_model *m, const char *dir) {
     snprintf(path, sizeof path, "%s/backbone.bin", dir);
     m->backbone_anon = !getenv("QWEN4_MMAP_BACKBONE");
     m->backbone = m->backbone_anon ? qw_load_anon(path, &m->backbone_size) : qw_mmap(path, &m->backbone_size);
-    if (!m->backbone) { fprintf(stderr, "qwen4: cannot read %s\n", path); return -1; }
+    if (!m->backbone) { fprintf(stderr, "qwen4: cannot read %s\n", path); qw_model_free(m); return -1; }
     int64_t want = json_int(json_get(json_get(json_get(m->manifest, "files"), "backbone.bin"), "size"), -1);
     if (want >= 0 && (size_t) want != m->backbone_size) {
         fprintf(stderr, "qwen4: %s is %zu bytes, manifest says %lld (incomplete download?)\n", path, m->backbone_size, (long long) want);
+        qw_model_free(m);
         return -1;
     }
 
@@ -278,6 +280,7 @@ void qw_model_free(qw_model *m) {
         else qw_munmap(m->backbone, m->backbone_size);
     }
     if (m->backbone_file) qw_munmap(m->backbone_file, m->backbone_size);
+    qw_free((void *) m->output_draft.data);   // the MTP draft's IQ4_NL copy (main.c), if built
     json_free(m->manifest);
     memset(m, 0, sizeof *m);
 }

@@ -5,13 +5,15 @@ set -euo pipefail
 MODEL=${1:-$HOME/packed}
 N=${2:-96}
 REF=${REF:-$HOME/ref}
+QWEN4=${QWEN4:-./qwen4}   # QWEN4=./qwen4.exe on Windows
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 fail=0
 run() {   # name sampler-args
   local name=$1; shift
-  ./qwen4 run -m "$MODEL" --tokens "$REF/$name/tokens.i32" -n "$N" --no-stream "$@" --out-tokens "$TMP/off.i32" 2>/dev/null
-  ./qwen4 run -m "$MODEL" --tokens "$REF/$name/tokens.i32" -n "$N" --no-stream "$@" --mtp --out-tokens "$TMP/on.i32" 2>"$TMP/on.log"
+  # MTP is on by default: the reference run must turn it off explicitly
+  "$QWEN4" run -m "$MODEL" --tokens "$REF/$name/tokens.i32" -n "$N" --no-stream "$@" --no-mtp --out-tokens "$TMP/off.i32" 2>/dev/null
+  "$QWEN4" run -m "$MODEL" --tokens "$REF/$name/tokens.i32" -n "$N" --no-stream "$@" --mtp-max 3 --out-tokens "$TMP/on.i32" 2>"$TMP/on.log"
   local acc; acc=$(grep -o "MTP accept [0-9]*% ([0-9.]* tok/pass)" "$TMP/on.log" || echo "MTP ?")
   if cmp -s "$TMP/off.i32" "$TMP/on.i32"; then
     printf '  %-16s %-22s identical (%d tokens)  %s\n' "$name" "$*" $(( $(stat -c %s "$TMP/on.i32") / 4 )) "$acc"

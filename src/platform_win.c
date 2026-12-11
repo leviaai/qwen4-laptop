@@ -516,6 +516,9 @@ void qw_mutex_unlock(qw_mutex *m) { ReleaseSRWLockExclusive(&m->l); }
 qw_cond *qw_cond_new(void) { qw_cond *c = malloc(sizeof *c); InitializeConditionVariable(&c->c); return c; }
 void qw_cond_wait(qw_cond *c, qw_mutex *m) { SleepConditionVariableSRW(&c->c, &m->l, INFINITE, 0); }
 void qw_cond_broadcast(qw_cond *c) { WakeAllConditionVariable(&c->c); }
+// SRW locks and condition variables need no cleanup on Windows
+void qw_mutex_free(qw_mutex *m) { free(m); }
+void qw_cond_free(qw_cond *c) { free(c); }
 
 // Worker pool, as on Linux: workers spin briefly on the job generation, then sleep on a condition variable.
 static struct {
