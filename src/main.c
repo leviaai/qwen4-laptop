@@ -133,6 +133,11 @@ static void parse(opts *o, int argc, char **argv) {
         else { fprintf(stderr, "unknown option %s\n", a); usage(); }
 #undef NEXT
     }
+    if (strcmp(o->effort, "off") && strcmp(o->effort, "low") && strcmp(o->effort, "high") &&
+        strcmp(o->effort, "xhigh")) {
+        fprintf(stderr, "invalid --effort %s (expected off, low, high or xhigh)\n", o->effort);
+        usage();
+    }
     if (o->ctx > 32768) o->ctx = 32768;
     if (o->batch < 1) o->batch = 1;
     if (o->batch > QW_MAX_BATCH) o->batch = QW_MAX_BATCH;
