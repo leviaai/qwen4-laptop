@@ -447,21 +447,48 @@ baseline, which drifted 3.2-5.8 tok/s with what else ran, so only side-by-side p
   16-core server throttled to 1 GB/s. Recommended cutoff 1.0 GB/s, only when the tuner has not measured.
 
 **Night of 13 Dec (laptop, unattended, 01:45-; branch `perf-rc4`; PERF_PLAN steps 2-4 items).**
-Free RAM was ~8.4 GB with WSL shut down (VS Code open), so rows are at 8G and 6G; 10G pages here.
+Free RAM was ~8.4-9.8 GB with WSL shut down (VS Code open), so rows are at 5.5G, 6G and 8G; 10G pages here.
 
-- Baseline at 6a0977b: 8G 6.00 tok/s (hit 79.0%), 6G 4.37-4.46 (hit 61.1%, 207 MB/token from the SSD).
-- **One-sweep DeltaNet step (098652c, bit-identical):** each state row is decayed, corrected and read while
-  in L1. memcmp test against the four-sweep form; prompt dumps and 96 MTP tokens identical to the old exe.
-  Profile (6G, 256 tokens, two runs each): dn recurrence 5.30/4.80 -> 4.53/4.74 ms per token. **The plan's
-  -10 to -15 ms per pass was far too high**: the 64 KB per-head state already sat in L2.
-- **qw_matmul_multi (61967b5, bit-identical):** attention + indexer (5 -> 1 dispatch), DeltaNet in-proj
-  (2 -> 1), shared gate + up (2 -> 1), n-gram key + value (2 -> 1), ~110 fewer barriers per pass; pool
-  counters on separate cache lines. memcmp test, ASan/TSan clean, dumps and tokens identical. Profile: hc
-  mixer, in-proj and attention unchanged within noise. **Neither change shows a wall-clock gain that the
-  noise below could resolve; no speedup is claimed.** Both are kept: identical output, small or zero cost.
-- **Draft experts counted only when accepted (63a2b64), reverted (9aec9da):** the SSD read more per token
-  with it (6G 207.1 -> 208.0 MB/token, 8G 112.2 -> 114.1; these do not depend on timing). Experts of
-  rejected drafts are often used again by the next verify; counting them was the better rule.
+**Result (rows "final", base 6a0977b vs 5d82fc1, 3 alternated rounds, quiet machine; every pair won):**
+
+| Budget | base tok/s | 5d82fc1 tok/s | SSD MB/token | expert hit |
+|---|---|---|---|---|
+| 5.5G | 4.19 | 4.25 (+1.4%) | 247.4 -> 239.0 | 53.5 -> 55.1% |
+| 6G | 4.65 | 4.76 (+2.3%) | 207.1 -> 197.5 | 61.1 -> 62.9% |
+| 8G | 6.07 | 6.64 (+9.4%) | 112.2 -> 100.2 | 79.0 -> 81.3% |
+
+All of it comes from the expert cache policy; the two compute changes measured neutral.
+
+- **Cache policy from recorded traces (a6fd236, 5d82fc1).** The routing does not depend on the cache, so
+  one recorded request trace per prompt (a temporary `QWEN4_TRACE` hook) replays exactly against any
+  policy and any cache size. A Python simulator reproduced the engine's hits and misses exactly (bench at
+  6G and 8G), and its predictions for the new policy matched the real runs to 0.1 MB/token. Seven traces:
+  bench, code, Chinese, Japanese, a 2797-token document, a 900-token story, thinking; at 18/31/57/83 slots
+  per layer (~5 GB / 6G / 8G / 10G):
+  - counts halving every 64 passes was too slow: 6-16 passes read 2-4% less; decaying a little every pass
+    (x0.933, half-life 10 passes) another 0-2%;
+  - a prompt's misses went only to the bypass ring, so generation began with an empty cache; they now
+    take empty cache slots (never an eviction): 1-10% less on a cold start, nothing once the cache is full;
+  - together 3.4/5.6/9.5/15.3% less read on average at the four sizes, worse on no trace;
+  - tried and not kept: an admission rule (miss enters only if hotter than the coldest; worse), LRU (much
+    worse), counting each expert once per request (worse), more slots for the MTP layer (<0.4%), counting
+    drafts' experts only once accepted (63a2b64, reverted in 9aec9da: more SSD reads, 207.1 -> 208.0 and
+    112.2 -> 114.1 MB/token; rejected drafts' experts are often used by the next verify).
+  - **Belady's optimum on the bench trace is 136 MB/token at 6G (now 197.5) and 68 at 8G (now 100.2):**
+    a smarter policy still has room. The simulator (scratch, not in the repo) is ~150 lines; worth adding to
+    tools/ with the trace hook if cache work continues.
+- **One-sweep DeltaNet step (098652c) and qw_matmul_multi + pool counters on separate cache lines
+  (61967b5): bit-identical, no measurable gain.** memcmp unit tests, ASan/TSan clean, prompt dumps and 96
+  MTP tokens identical to the previous exe. Profile: dn recurrence ~0.4 ms per token less, hc mixer and
+  in-proj unchanged; isolation rounds (rows "isolate") within +-2.5%. **The hc mixer is not barrier-bound
+  as PERF_PLAN step 4 assumed:** hc down (260 x 8192) and hc up (8192 x 256) are 2.2 MB of Q8_0 each, 82
+  calls of each per pass = ~360 MB per pass, ~16 ms at the laptop's ~23 GB/s, which is what it takes. The
+  plan's -10 to -15 ms for the DeltaNet step was also far too high (the 64 KB state sat in L2). Kept
+  because the output is identical; either commit can be dropped if simpler code is preferred.
+- Main thread pinned to the P cores (QWEN4_PIN experiment, not kept): no gain.
+- **Prompt speed is bimodal on this laptop, ~18 or ~21 tok/s, whatever the exe** (rows tonight): every
+  section of the prompt profile scales together, so it is the CPU's clock (turbo budget), not the code.
+  Compare prompt speeds only over several rounds.
 - **Draft copy of the output matrix at 6G: no difference** (with 4.22/4.19, without 4.14/4.23 tok/s).
   Without it the cache gains 286 MB (hit 61.1 -> 63.7%, SSD 207 -> 192 MB/token) but each draft reads the
   Q8_0 matrix; the two cancel. No budget rule added.
@@ -472,13 +499,12 @@ Free RAM was ~8.4 GB with WSL shut down (VS Code open), so rows are at 8G and 6G
   make it safe.
 - `--dump` on a long prompt (15_document, 2797 tokens) crashed: every intermediate of every layer is
   kept, realloc returned NULL. Now it stops with a message (807dee5).
-- **Benchmarks after ~02:30 were unusable** (8G 2.4-5.9 tok/s, 6G 2.6-4.2, same exe): Defender up to 81%
-  CPU, a svchost at 72%, and Windows paging (pagefile grew to 11.3 GB, peak use 9.4 GB, C: free 25.7 ->
-  20.6 GB; the crashed dump runs and 8G with ~8.3 GB free pushed it). doctor read 1.10-1.17 GB/s instead
-  of 1.2-1.3. Within one profiled run the verify pass took 577-960 ms for the same work: it is all SSD
-  wait. Windows Update had also downloaded KB5143579 with a restart pending and active hours 9-3, so the
-  machine may restart between 03:00 and 09:00. **For unattended runs: pause updates, and benchmark at a
-  budget at least 1.5 GB below the free RAM.**
+- **Benchmarks between ~02:30 and 03:30 were unusable** (8G 2.4-5.9 tok/s for the same exe): Defender up
+  to 81% CPU, a svchost at 72%, and Windows paging (pagefile grew to 11.3 GB, peak use 9.4 GB, C: free
+  25.7 -> 20.6 GB; the crashed dump runs and 8G with ~8.3 GB free pushed it). After 03:45 the machine was
+  quiet (2-9% CPU before each run, now noted in every row). Windows Update had downloaded KB5143579 with a
+  restart pending and active hours 9-3. **For unattended runs: pause updates, shut WSL down after every
+  build, and benchmark at a budget at least 1.5 GB below the free RAM.**
 - A frequency-ranked draft vocabulary (drafts search only frequent tokens; the verify is exact, so the
   output is unchanged) could save most of the ~36 ms per pass the drafts spend on the output matrix. A
   prefix of the token ids is not a frequency rank for this vocabulary: ids below 64k cover 84% of the

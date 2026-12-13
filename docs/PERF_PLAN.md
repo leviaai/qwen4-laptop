@@ -5,6 +5,19 @@ prompts with a check of every item against the code and docs/PROGRESS.md. It ref
 docs/PLAN.md. Read CLAUDE.md and docs/PROGRESS.md first. Work the steps in order: each one ends with the
 gate below and its own commit.
 
+## Update after the night of 13 Dec (details: PROGRESS.md)
+
+- **Done, measured:** expert cache policy from recorded traces (faster count decay, prompt misses fill an
+  empty cache): 8G 6.07 -> 6.64 tok/s, 6G 4.65 -> 4.76, 5.5G 4.19 -> 4.25 (bench, cold). Not in the
+  steps below; the simulator shows more room (Belady 136 vs 197.5 MB/token at 6G).
+- **Done, no measurable gain (bit-identical, kept):** step 3's one-sweep DeltaNet step (the -10 to -15 ms
+  estimate was wrong: ~1 ms per pass) and step 4's `qw_matmul_multi` and pool cache lines.
+- **Step 4's premise is wrong:** the hc mixer is RAM-bandwidth-bound (2 x 2.2 MB of Q8_0 per call, ~360 MB
+  per pass), not barrier-bound. Fewer barriers cannot remove its ~16-20 ms per pass.
+- **Step 2's ring 48 -> 28 is unsafe as written** (verify passes can pin up to 8T experts in the ring with
+  a small cache); size the ring from the slots per layer instead.
+- Draft copy on/off at 6G: no difference. Main thread on the P cores: no gain.
+
 ## Where speed stands, and the goal
 
 On the test laptop (i5-1335U, 8 GB budget, MTP 3, bench prompt):
