@@ -481,6 +481,9 @@ the cache policy does not touch arithmetic and the compute changes are bit-ident
     one trace), counting
     drafts' experts only once accepted (63a2b64, reverted in 9aec9da: more SSD reads, 207.1 -> 208.0 and
     112.2 -> 114.1 MB/token; rejected drafts' experts are often used by the next verify).
+  - eviction is tuned out: around the kept policy (8 traces, 18-83 slots) half-lives 6/15/25 passes, a
+    recency bonus or penalty in the score and LRU-2 are all within -0.3% on average or worse (LRU-2 +76%);
+    the gap to the optimum below needs a prediction of upcoming experts, not a better eviction rule.
   - **Belady's optimum on the bench trace is 136 MB/token at 6G (now 197.5) and 68 at 8G (now 100.2):**
     a smarter policy still has room. The simulator (scratch, not in the repo) is ~150 lines; worth adding to
     tools/ with the trace hook if cache work continues.
