@@ -161,7 +161,13 @@ static void dump_tap(void *ud, const char *name, int layer, const float *data, i
     for (int i = 0; i < D.n; i++) if (!strcmp(D.d[i].name, full)) { e = &D.d[i]; break; }
     if (!e) { e = &D.d[D.n++]; memset(e, 0, sizeof *e); snprintf(e->name, 64, "%s", full); e->per = per; }
     size_t need = e->n + (size_t) per * n_tokens;
-    if (need > e->cap) { e->cap = need * 2; e->data = realloc(e->data, e->cap * sizeof(float)); }
+    if (need > e->cap) {
+        // every intermediate of every layer is kept until the end: a long prompt needs tens of GB
+        float *p = realloc(e->data, need * 2 * sizeof(float));
+        if (!p) QW_DIE("--dump: out of memory at %s after %zu tokens (dump a shorter prompt)", full, e->n / (size_t) per);
+        e->data = p;
+        e->cap = need * 2;
+    }
     memcpy(e->data + e->n, data, sizeof(float) * (size_t) per * n_tokens);
     e->n = need;
     (void) ud;
