@@ -501,9 +501,9 @@ the cache policy does not touch arithmetic and the compute changes are bit-ident
   Q8_0 matrix; the two cancel. No budget rule added.
 - **Ring 48 -> 28 (PERF_PLAN step 2) is not safe as planned:** a verify pass of T tokens pins up to 8T
   distinct experts per layer, and with a small cache they all land in the ring (pick_slot's fallback):
-  32 at MTP 3, 56 at `--mtp-max 6`, so 28 slots would die with "no free slot" (48 already can at
-  `--mtp-max 6` with a tiny cache). Gain ~44 MB: skipped. Sizing the ring from the slots per layer would
-  make it safe.
+  32 at MTP 3, 56 at `--mtp-max 6`; past the ring a miss takes the coldest unpinned cache slot, so 28
+  slots would only be safe while the cache has enough of them. Gain ~44 MB: skipped. (48 does not crash:
+  checked at the smallest budget the engine accepts, 4.0G = 164 cache slots, with `--mtp-max 6`.)
 - `--dump` on a long prompt (15_document, 2797 tokens) crashed: every intermediate of every layer is
   kept, realloc returned NULL. Now it stops with a message (807dee5).
 - **Benchmarks between ~02:30 and 03:30 were unusable** (8G 2.4-5.9 tok/s for the same exe): Defender up
