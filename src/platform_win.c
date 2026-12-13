@@ -526,17 +526,15 @@ static struct {
     HANDLE *threads;
     SRWLOCK mu;
     CONDITION_VARIABLE cv;
+    atomic_int gen;          // incremented per job
+    atomic_int next;         // next task index
+    atomic_int done;         // workers finished with the current job
+    atomic_int sleeping;
     int gen0;                // the generation when the workers started: they wait for the next one
     int stop;
-    // each counter on its own cache line: a task grab (next) or a finish (done) does not invalidate the
-    // line the waiting workers poll (gen); fn, ctx and n_tasks are read together with gen
-    _Alignas(64) atomic_int gen;   // incremented per job
     qw_task_fn fn;
     void *ctx;
     int n_tasks;
-    _Alignas(64) atomic_int next;  // next task index
-    _Alignas(64) atomic_int done;  // workers finished with the current job
-    _Alignas(64) atomic_int sleeping;
 } P;
 
 static void pool_work(int thread) {

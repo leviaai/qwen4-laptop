@@ -901,61 +901,6 @@ static void test_dn_step(void) {
     printf("  DeltaNet step, one sweep per row against four sweeps: bit-identical (scalar%s): %s\n", nt == 2 ? ", avx2" : "", OK());
 }
 
-// qw_matmul_multi against one qw_matmul per matrix: bit-identical outputs, mixed weight types (two vector
-// types share the scratch), several token counts, strided outputs, on a pool of 4 threads
-static void test_matmul_multi(void) {
-    section_start = failures;
-    const int cols = 512, n = 5;
-    const int types[5] = { QW_Q8_0, QW_Q4_K, QW_IQ4_NL, QW_Q6_K, QW_Q4_K };
-    const int rows[5] = { 100, 7, 33, 260, 5 };
-    qw_mat W[5];
-    const qw_mat *wp[5];
-    for (int i = 0; i < n; i++) {
-        const size_t rb = qw_row_bytes(types[i], cols);
-        uint8_t *d = malloc(rb * (size_t) rows[i]);
-        for (size_t b = 0; b < rb * (size_t) rows[i]; b++) d[b] = (uint8_t) rnd();
-        // sane fp16 scales in every block
-        const int bs = qw_type_bytes(types[i]), nblk = (int) (rb * (size_t) rows[i] / (size_t) bs);
-        const int doff = types[i] == QW_Q6_K ? 208 : 0;
-        for (int k = 0; k < nblk; k++) {
-            const qw_f16 s = qw_f32_to_f16(0.001f + 0.0001f * (float) (rnd() % 100));
-            memcpy(d + (size_t) k * bs + doff, &s, 2);
-            if (types[i] == QW_Q4_K) memcpy(d + (size_t) k * bs + 2, &s, 2);
-        }
-        W[i] = (qw_mat) { types[i], rows[i], cols, rb, d };
-        wp[i] = &W[i];
-    }
-    qw_cpu_init_kernels(0);
-    qw_pool_init(4);
-    const int Ts[4] = { 1, 3, 4, 9 };
-    float *X = malloc(sizeof(float) * 9 * cols);
-    for (int i = 0; i < 9 * cols; i++) X[i] = (float) (rnd() % 20001) / 10000.0f - 1.0f;
-    uint8_t *scratch = malloc(1u << 20);
-    const int counts[3] = { 1, 2, 5 };   // one alone (from the middle of the list), two, all five
-    for (int ti = 0; ti < 4; ti++)
-        for (int ci = 0; ci < 3; ci++) {
-            const int T = Ts[ti], k = counts[ci], first = k == 1 ? 3 : 0;
-            float *ya[5], *yb[5];
-            int ld[5];
-            for (int i = 0; i < k; i++) {
-                const int m = first + i;
-                ld[i] = rows[m] + 3;
-                ya[i] = calloc((size_t) T * ld[i], sizeof(float));
-                yb[i] = calloc((size_t) T * ld[i], sizeof(float));
-                qw_matmul(&W[m], X, T, cols, ya[i], ld[i], scratch);
-            }
-            qw_matmul_multi(k, wp + first, X, T, cols, yb, ld, scratch);
-            for (int i = 0; i < k; i++) {
-                CHECK(!memcmp(ya[i], yb[i], sizeof(float) * (size_t) T * ld[i]), "matmul_multi: %d matrices, #%d differs at T=%d", k, i, T);
-                free(ya[i]); free(yb[i]);
-            }
-        }
-    qw_pool_shutdown();
-    for (int i = 0; i < n; i++) free((void *) W[i].data);
-    free(X); free(scratch);
-    printf("  matmul of several matrices in one dispatch: bit-identical to one matmul each (%s): %s\n", qw_k.name, OK());
-}
-
 int main(int argc, char **argv) {
     qw_platform_init();
 #ifdef _WIN32
@@ -972,7 +917,6 @@ int main(int argc, char **argv) {
     test_experts();
     test_experts_admit();
     test_dn_step();
-    test_matmul_multi();
     test_ngram();
     test_tuner();
     test_read_line();

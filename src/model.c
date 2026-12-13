@@ -86,7 +86,6 @@ struct qw_ctx {
 static size_t moe_job_bytes(void);
 
 static size_t max_qrow;   // bytes of the largest quantized activation row
-static size_t qscratch_bytes;   // bytes of the context's qscratch (qw_matmul_multi checks its use)
 
 // ---------------------------------------------------------------- small math helpers
 
@@ -208,54 +207,7 @@ void qw_matmul(const qw_mat *W, const float *X, int T, int ldx, float *Y, int ld
     qw_pool_run(mm_task, &j, (W->rows + chunk - 1) / chunk);
 }
 
-// Several matrices on the same input (Y_i[t][r] = W_i[r] . X[t]): X is quantized once per vector type and the
-// row chunks of all matrices run in one pool dispatch, so one barrier instead of n. Every output value is
-// computed by mm_task exactly as qw_matmul computes it (the chunks only decide which thread does a row).
-typedef struct { mm_job j[QW_MM_MULTI]; int first[QW_MM_MULTI + 1]; } mm_multi_job;
-static void mm_multi_task(void *ctx, int task, int thread) {
-    const mm_multi_job *m = ctx;
-    int i = 0;
-    while (task >= m->first[i + 1]) i++;
-    mm_task((void *) &m->j[i], task - m->first[i], thread);
-}
-
-void qw_matmul_multi(int n, const qw_mat *const *W, const float *X, int T, int ldx, float *const *Y, const int *ldy, void *scratch) {
-    QW_ASSERT(n >= 1 && n <= QW_MM_MULTI);
-    mm_multi_job m;
-    int vts[QW_MM_MULTI], nvt = 0;
-    uint8_t *xqs[QW_MM_MULTI];
-    size_t off = 0;
-    const int nth = qw_pool_size();
-    m.first[0] = 0;
-    for (int i = 0; i < n; i++) {
-        QW_ASSERT(W[i]->cols == W[0]->cols);
-        const int vt = qw_vec_dot_type(W[i]->type);
-        const size_t qrow = qw_row_bytes(vt, W[i]->cols);
-        int k = 0;
-        while (k < nvt && vts[k] != vt) k++;
-        if (k == nvt) {   // first matrix with this vector type: quantize X for it
-            vts[nvt] = vt;
-            xqs[nvt] = (uint8_t *) scratch + off;
-            off += ((size_t) T * qrow + 63) & ~(size_t) 63;
-            QW_ASSERT(!qscratch_bytes || off <= qscratch_bytes);
-            q_job qj = { vt, X, ldx, xqs[nvt], qrow, W[i]->cols };
-            PROF(P_QUANT, if (T > 4) qw_pool_run(q_task, &qj, T); else for (int t = 0; t < T; t++) q_task(&qj, t, 0));
-            nvt++;
-        }
-        int chunk = (W[i]->rows + nth * 4 - 1) / (nth * 4);
-        if (chunk < 4) chunk = 4;
-        m.j[i] = (mm_job) { W[i], xqs[k], qrow, T, Y[i], ldy[i], chunk };
-        m.first[i + 1] = m.first[i] + (W[i]->rows + chunk - 1) / chunk;
-    }
-    for (int i = n + 1; i <= QW_MM_MULTI; i++) m.first[i] = m.first[n];
-    qw_pool_run(mm_multi_task, &m, m.first[n]);
-}
-
 #define MATMUL(W, X, T, ldx, Y, ldy) qw_matmul(&(W), X, T, ldx, Y, ldy, c->qscratch)
-// MATMUL2/MATMUL5: matrices on the same input X in one dispatch (qw_matmul_multi)
-#define MATMUL2(W0, Y0, ld0, W1, Y1, ld1, X, T, ldx) do { \
-    const qw_mat *w_[2] = { &(W0), &(W1) }; float *y_[2] = { Y0, Y1 }; const int l_[2] = { ld0, ld1 }; \
-    qw_matmul_multi(2, w_, X, T, ldx, y_, l_, c->qscratch); } while (0)
 
 // ---------------------------------------------------------------- context
 
@@ -301,8 +253,7 @@ qw_ctx *qw_ctx_new(qw_model *m, qw_ctx_params p) {
     c->sel_stride = QW_MIN(p.max_ctx, h->idx_top_k + h->kpool);   // selected cells per token at most
     c->sel = qw_alloc(sizeof(int32_t) * (size_t) c->sel_stride * (size_t) B);
     max_qrow = (size_t) H * 4;
-    qscratch_bytes = (size_t) B * max_qrow;
-    c->qscratch = qw_alloc(qscratch_bytes);
+    c->qscratch = qw_alloc((size_t) B * max_qrow);
     c->logits_tmp = zalloc_f((size_t) h->n_vocab);
     const int BU = B * h->n_expert_used;
     c->moe_h = zalloc_f((size_t) BU * h->n_ff_exp);
@@ -447,7 +398,8 @@ static void ple(qw_ctx *c, int il, int T) {
 
     float *key = c->big2;          // [T][H]
     float *value = c->o;           // [T][E]
-    MATMUL2(L->ple_key, key, H, L->ple_value, value, E, c->ple_emb, T, E);
+    MATMUL(L->ple_key, c->ple_emb, T, E, key, H);
+    MATMUL(L->ple_value, c->ple_emb, T, E, value, E);
     float *gate = c->small;        // [T][HC]
     float *gated = c->g;           // [T][H]
     for (int t = 0; t < T; t++) {
@@ -614,8 +566,9 @@ static void deltanet(qw_ctx *c, int il, int T, const float *x, float *o) {
     const int conv_ch = 2 * NK * S + h->ssm_inner;
     const int ldz = conv_ch + h->ssm_inner;
     float *qkvz = c->big;                 // [T][conv_ch + inner]
+    PROF(P_DN_IN, MATMUL(L->qkv_gate, x, T, E, qkvz, ldz));
     float *ba = c->small;                 // [T][2*NV]
-    PROF(P_DN_IN, MATMUL2(L->qkv_gate, qkvz, ldz, L->beta_alpha, ba, 2 * NV, x, T, E));
+    MATMUL(L->beta_alpha, x, T, E, ba, 2 * NV);
 
     double t0 = qw_time();
     TAP("linear_attn_qkvz", il, qkvz, ldz, T);
@@ -762,14 +715,13 @@ static void qsa(qw_ctx *c, int il, int T, int pos0, const float *x, float *o) {
     const int E = h->n_embd, D = h->head_dim, NH = h->n_head, NKV = h->n_head_kv, ID = h->idx_dim, KP = h->kpool;
     float *qg = c->big;                                 // [T][2*NH*D]
     float *kv = c->big2;                                // [T][2*NKV*D]: k then v
+    MATMUL(L->wq, x, T, E, qg, 2 * NH * D);
+    MATMUL(L->wk, x, T, E, kv, 2 * NKV * D);
+    MATMUL(L->wv, x, T, E, kv + NKV * D, 2 * NKV * D);
     float *idxq = c->g;                                 // [T][idx_heads*ID]
     float *idxk = c->xn;                                // [T][ID]
-    {   // the five projections of x in one dispatch
-        const qw_mat *w[5] = { &L->wq, &L->wk, &L->wv, &L->idx_q, &L->idx_k };
-        float *y[5] = { qg, kv, kv + NKV * D, idxq, idxk };
-        const int ld[5] = { 2 * NH * D, 2 * NKV * D, 2 * NKV * D, h->idx_heads * ID, ID };
-        qw_matmul_multi(5, w, x, T, E, y, ld, c->qscratch);
-    }
+    MATMUL(L->idx_q, x, T, E, idxq, h->idx_heads * ID);
+    MATMUL(L->idx_k, x, T, E, idxk, ID);
 
     double t0 = qw_time();
     float *q = c->attn_out;                             // [T][NH*D] attention output
@@ -1130,7 +1082,8 @@ static void moe(qw_ctx *c, int il, int T, const float *x, float *o) {
 
     // shared expert while the routed ones load
     float *sh_g = c->big, *sh_u = c->big + (size_t) T * h->n_ff_shexp;
-    MATMUL2(L->sh_gate, sh_g, h->n_ff_shexp, L->sh_up, sh_u, h->n_ff_shexp, x, T, E);
+    MATMUL(L->sh_gate, x, T, E, sh_g, h->n_ff_shexp);
+    MATMUL(L->sh_up, x, T, E, sh_u, h->n_ff_shexp);
     moe_tok_job mt = { c, il, x, o, sh_g, sh_u, 0, 0, 0 };
     run_tasks(moe_tok_task, &mt, T, T);
     TAP("ffn_swiglu", il, sh_g, h->n_ff_shexp, T);

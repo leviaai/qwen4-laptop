@@ -493,8 +493,10 @@ the cache policy does not touch arithmetic and the compute changes are bit-ident
   in-proj unchanged; isolation rounds (rows "isolate") within +-2.5%. **The hc mixer is not barrier-bound
   as PERF_PLAN step 4 assumed:** hc down (260 x 8192) and hc up (8192 x 256) are 2.2 MB of Q8_0 each, 82
   calls of each per pass = ~360 MB per pass, ~16 ms at the laptop's ~23 GB/s, which is what it takes. The
-  plan's -10 to -15 ms for the DeltaNet step was also far too high (the 64 KB state sat in L2). Kept
-  because the output is identical; either commit can be dropped if simpler code is preferred.
+  plan's -10 to -15 ms for the DeltaNet step was also far too high (the 64 KB state sat in L2). Owner's
+  decision (13 Dec): the DeltaNet step kept (short, as clear as before); qw_matmul_multi and the pool
+  cache lines reverted (~130 lines for no gain); worth retrying only if a profile shows dispatch time.
+  The revert gives byte-identical prompt dumps and MTP tokens to 5d82fc1, so its check-full stands.
 - Main thread pinned to the P cores (QWEN4_PIN experiment, not kept): no gain.
 - **Prompt speed is bimodal on this laptop, ~18 or ~21 tok/s, whatever the exe** (rows tonight): every
   section of the prompt profile scales together, so it is the CPU's clock (turbo budget), not the code.
