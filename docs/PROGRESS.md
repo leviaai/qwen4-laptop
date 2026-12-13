@@ -459,6 +459,11 @@ Free RAM was ~8.4-9.8 GB with WSL shut down (VS Code open), so rows are at 5.5G,
 
 All of it comes from the expert cache policy; the two compute changes measured neutral.
 
+**Checks on 5d82fc1: make test (Linux), tests/golden_small.sh (40 layers), tests/mtp_equal.sh 7/7 and
+check-full PASS** (laptop, 8 threads, QWEN4_NO_TUNE=1): every figure identical to 39fa046's run (teacher
+96.77% vs floor 97.12%, mean KLD 0.026268, p99 0.287390, same-top 93.36%, perplexity 6.4884), as expected:
+the cache policy does not touch arithmetic and the compute changes are bit-identical. 51 min.
+
 - **Cache policy from recorded traces (a6fd236, 5d82fc1).** The routing does not depend on the cache, so
   one recorded request trace per prompt (a temporary `QWEN4_TRACE` hook) replays exactly against any
   policy and any cache size. A Python simulator reproduced the engine's hits and misses exactly (bench at
@@ -471,7 +476,9 @@ All of it comes from the expert cache policy; the two compute changes measured n
     take empty cache slots (never an eviction): 1-10% less on a cold start, nothing once the cache is full;
   - together 3.4/5.6/9.5/15.3% less read on average at the four sizes, worse on no trace;
   - tried and not kept: an admission rule (miss enters only if hotter than the coldest; worse), LRU (much
-    worse), counting each expert once per request (worse), more slots for the MTP layer (<0.4%), counting
+    worse), counting each expert once per request (worse), more slots for the MTP layer (<0.4%), a recency guard
+    (never evict an expert used in the last N passes: mixed, -0.4 to -1.0% on average but up to +3.3% on
+    one trace), counting
     drafts' experts only once accepted (63a2b64, reverted in 9aec9da: more SSD reads, 207.1 -> 208.0 and
     112.2 -> 114.1 MB/token; rejected drafts' experts are often used by the next verify).
   - **Belady's optimum on the bench trace is 136 MB/token at 6G (now 197.5) and 68 at 8G (now 100.2):**
