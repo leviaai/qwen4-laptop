@@ -155,6 +155,10 @@ void qw_prof_reset(void);
 
 // matrix x batch helper used by the layers: Y[t][r] = W[r] . X[t]
 void qw_matmul(const qw_mat *W, const float *X, int T, int ldx, float *Y, int ldy, void *scratch);
+// up to QW_MM_MULTI matrices with the same number of columns on the same X, in one pool dispatch; each
+// Y[i] is bit-identical to qw_matmul(W[i], ...)
+#define QW_MM_MULTI 5
+void qw_matmul_multi(int n, const qw_mat *const *W, const float *X, int T, int ldx, float *const *Y, const int *ldy, void *scratch);
 // one DeltaNet state update for one head (S x S state; Msrc may equal M); out may be NULL
 void qw_dn_step(int S, const float *Msrc, float *M, const float *q, const float *k, const float *v,
                 float beta, float decay, float *out);
