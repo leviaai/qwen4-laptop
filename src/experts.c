@@ -1,7 +1,7 @@
 // Expert manager. See experts.h.
 //
 // Direct mode cache policy (spec "Cache policy"):
-//  - every (layer, expert) has a use count; all counts are halved every AGE_TOKENS passes (ageing).
+//  - every (layer, expert) has a use count; all counts decay by AGE_FACTOR every pass (ageing).
 //  - a miss loads into a free slot, or evicts the cached expert with the lowest count. (The spec's rule
 //    that a cold expert never evicts a frequently used one, i.e. the miss goes to the transient ring
 //    unless its count is higher, froze the cache: replayed on a recorded 1000-token trace it gave 80.6%
@@ -21,10 +21,13 @@
 #include "experts.h"
 #include "platform.h"
 
-// Counts halve every AGE_TOKENS forward passes (n_layer requests). 64 -> 10 on 13 Dec: replaying recorded
-// request traces of 7 prompts (bench, code, Chinese, Japanese, a 2797-token document, a 900-token story,
-// thinking) at 18-83 slots per layer, any period from 6 to 16 passes read 2-4% less from the SSD than 64.
-#define AGE_TOKENS 10
+// Counts decay by AGE_FACTOR every forward pass (n_layer requests): they halve every 10 passes. Chosen on
+// 13 Dec by replaying recorded request traces of 7 prompts (bench, code, Chinese, Japanese, a 2797-token
+// document, a 900-token story, thinking) at 18-83 slots per layer: halving every 64 passes read 2-4% more
+// from the SSD than every 6 to 16; decaying a little every pass instead of halving every 10 saved another
+// 0-2% (more with more slots) and was worse on no trace by more than 0.5%.
+#define AGE_TOKENS 1
+#define AGE_FACTOR 0.93303299f   // 0.5^(1/10)
 #define TRANSIENT_SLOTS 48   // bypass ring: prefill streaming (2 x 24), and misses when every slot is pinned
 #define MAX_JOBS 4096
 #define MAX_CLS 8            // distinct blob sizes (more fall back to the next larger class)
@@ -285,7 +288,8 @@ static void bump(qw_experts *x, int s) {
 
 static void age_counts(qw_experts *x) {
     const int nkeys = x->n_layers * x->n_expert;
-    for (int k = 0; k < nkeys; k++) x->count[k] *= 0.5f;
+    // tiny counts become 0 rather than denormals (slow arithmetic on x86)
+    for (int k = 0; k < nkeys; k++) x->count[k] = x->count[k] < 1e-6f ? 0.0f : x->count[k] * AGE_FACTOR;
 }
 
 void qw_experts_request(qw_experts *x, int layer, const int *ids, int n) {
