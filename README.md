@@ -4,7 +4,7 @@ A single-purpose C engine that runs **Qwen4-35B-A3B** on an ordinary x86 laptop 
 8 GB of RAM and an SSD. Only the 3 GB backbone has to stay in RAM. The experts (21 GB) and the n-gram table (12 GB) are read from the SSD as each token
 needs them, through a RAM cache sized to the machine.
 
-**Status: pre-release v0.10.0-rc3, for testing.** Windows and Linux builds, the self-tuner and the laptop speed work.
+**Status: pre-release v0.10.0-rc4, for testing.** Windows and Linux builds, the self-tuner and the laptop speed work.
 Checked with the model on a Linux server and on one Windows laptop (i5-1335U, 16 GB): the output matches llama.cpp
 within its own noise. Not yet measured: an 8 GB machine, battery power, long sustained runs. The last full release is
 v0.9.1-linux.
@@ -13,14 +13,14 @@ See [docs/PROGRESS.md](docs/PROGRESS.md) for what is done, how it is checked and
 
 ## Install
 
-Windows 10 (1903 or newer) or 11, in PowerShell (pre-release v0.10.0-rc3):
+Windows 10 (1903 or newer) or 11, in PowerShell (pre-release v0.10.0-rc4):
 ```powershell
-irm https://raw.githubusercontent.com/leviaai/qwen4-laptop/v0.10.0-rc3/install.ps1 | iex
+irm https://raw.githubusercontent.com/leviaai/qwen4-laptop/v0.10.0-rc4/install.ps1 | iex
 ```
 
-Linux (pre-release v0.10.0-rc3; use `main` instead of the tag for the v0.9.1-linux release):
+Linux (pre-release v0.10.0-rc4):
 ```bash
-curl -fsSL https://raw.githubusercontent.com/leviaai/qwen4-laptop/v0.10.0-rc3/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/leviaai/qwen4-laptop/v0.10.0-rc4/install.sh | bash
 ```
 On Windows the download can go to another drive, such as a USB disk (`$env:QWEN4_DOWNLOAD = "D:\qwen4-download"`
 before running it): only the 35 GB model has to be on the SSD. Repacking needs Python 3 (`winget install Python.Python.3.12`).
@@ -64,7 +64,7 @@ NVMe, Windows 11, on the charger):
 | Situation | Free RAM | Budget it picks | Chat | Benchmark |
 |---|---|---|---|---|
 | Browser, editor and WSL open | ~7 GB | ~5 GB | ~2.5-3 tok/s | ~3 tok/s |
-| Big programs closed | ~10 GB | ~8.5 GB | ~4.3-5.5 tok/s | ~6 tok/s |
+| Big programs closed | ~10 GB | ~8.5 GB | ~4.3-5.5 tok/s | ~6.5 tok/s |
 | llama.cpp, same laptop, for comparison | | | | 3.2-3.5 tok/s |
 
 An 8 GB laptop has not been measured yet. It will have much less RAM free, so expect it to be slower.
@@ -95,7 +95,7 @@ An 8 GB laptop has not been measured yet. It will have much less RAM free, so ex
 | CPU | x86-64 with AVX2 + FMA (Intel Haswell 2013+, AMD Zen 2017+) | 4+ cores |
 | RAM | 8 GB | 16 GB+ |
 | Disk | SSD, ~75 GB free during install, 35 GB after | NVMe |
-| OS | Linux x86-64 (any distro: the binary is static); Windows 10 1903+ or 11 (pre-release v0.10.0-rc3) | |
+| OS | Linux x86-64 (any distro: the binary is static); Windows 10 1903+ or 11 (pre-release v0.10.0-rc4) | |
 
 Hard disks and slow eMMC are not supported. `qwen4 doctor` measures your drive.
 
@@ -135,8 +135,9 @@ On a laptop (ASUS Vivobook 16: Intel Core i5-1335U, 2 performance + 8 efficiency
 | qwen4, `--ram-budget 8G` | 18.0-18.3 | 6.1-6.2 | 79.0% | 112 |
 | qwen4, `--ram-budget 10G` | 18.1 | 6.7 | 87.2% | 68 |
 | qwen4, `--ram-budget 8G`, 1000 greedy tokens of an essay | – | 5.8 | 84.0% | 94 |
+| qwen4 v0.10.0-rc4 (expert cache adapts faster), `--ram-budget 8G`, 13 Dec | 20.7-21.0 | 6.6 | 81.3% | 100 |
 
-- About 1.8x llama.cpp's generation speed on the same laptop, and 3x its prompt speed.
+- About 1.9-2x llama.cpp's generation speed on the same laptop (rc4; 1.8x for rc3), and 3x its prompt speed.
 - Closing other programs is the biggest free speed-up: every GB of budget goes to the expert cache (8G -> 10G: +10%).
 - On this laptop the SSD (~1.35 GB/s) and the RAM bandwidth are both near their limits; see docs/PROGRESS.md.
 - Windows caps this laptop's CPU at about 1 GHz while the screen is off, which halves the speed. Leave the screen
