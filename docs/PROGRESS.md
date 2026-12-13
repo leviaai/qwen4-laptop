@@ -446,6 +446,45 @@ baseline, which drifted 3.2-5.8 tok/s with what else ran, so only side-by-side p
   5.5-5.76 on, 8G), so the proposed "off below 1.5 GB/s" would slow it down; the -17/-31% rows were a
   16-core server throttled to 1 GB/s. Recommended cutoff 1.0 GB/s, only when the tuner has not measured.
 
+**Night of 13 Dec (laptop, unattended, 01:45-; branch `perf-rc4`; PERF_PLAN steps 2-4 items).**
+Free RAM was ~8.4 GB with WSL shut down (VS Code open), so rows are at 8G and 6G; 10G pages here.
+
+- Baseline at 6a0977b: 8G 6.00 tok/s (hit 79.0%), 6G 4.37-4.46 (hit 61.1%, 207 MB/token from the SSD).
+- **One-sweep DeltaNet step (098652c, bit-identical):** each state row is decayed, corrected and read while
+  in L1. memcmp test against the four-sweep form; prompt dumps and 96 MTP tokens identical to the old exe.
+  Profile (6G, 256 tokens, two runs each): dn recurrence 5.30/4.80 -> 4.53/4.74 ms per token. **The plan's
+  -10 to -15 ms per pass was far too high**: the 64 KB per-head state already sat in L2.
+- **qw_matmul_multi (61967b5, bit-identical):** attention + indexer (5 -> 1 dispatch), DeltaNet in-proj
+  (2 -> 1), shared gate + up (2 -> 1), n-gram key + value (2 -> 1), ~110 fewer barriers per pass; pool
+  counters on separate cache lines. memcmp test, ASan/TSan clean, dumps and tokens identical. Profile: hc
+  mixer, in-proj and attention unchanged within noise. **Neither change shows a wall-clock gain that the
+  noise below could resolve; no speedup is claimed.** Both are kept: identical output, small or zero cost.
+- **Draft experts counted only when accepted (63a2b64), reverted (9aec9da):** the SSD read more per token
+  with it (6G 207.1 -> 208.0 MB/token, 8G 112.2 -> 114.1; these do not depend on timing). Experts of
+  rejected drafts are often used again by the next verify; counting them was the better rule.
+- **Draft copy of the output matrix at 6G: no difference** (with 4.22/4.19, without 4.14/4.23 tok/s).
+  Without it the cache gains 286 MB (hit 61.1 -> 63.7%, SSD 207 -> 192 MB/token) but each draft reads the
+  Q8_0 matrix; the two cancel. No budget rule added.
+- **Ring 48 -> 28 (PERF_PLAN step 2) is not safe as planned:** a verify pass of T tokens pins up to 8T
+  distinct experts per layer, and with a small cache they all land in the ring (pick_slot's fallback):
+  32 at MTP 3, 56 at `--mtp-max 6`, so 28 slots would die with "no free slot" (48 already can at
+  `--mtp-max 6` with a tiny cache). Gain ~44 MB: skipped. Sizing the ring from the slots per layer would
+  make it safe.
+- `--dump` on a long prompt (15_document, 2797 tokens) crashed: every intermediate of every layer is
+  kept, realloc returned NULL. Now it stops with a message (807dee5).
+- **Benchmarks after ~02:30 were unusable** (8G 2.4-5.9 tok/s, 6G 2.6-4.2, same exe): Defender up to 81%
+  CPU, a svchost at 72%, and Windows paging (pagefile grew to 11.3 GB, peak use 9.4 GB, C: free 25.7 ->
+  20.6 GB; the crashed dump runs and 8G with ~8.3 GB free pushed it). doctor read 1.10-1.17 GB/s instead
+  of 1.2-1.3. Within one profiled run the verify pass took 577-960 ms for the same work: it is all SSD
+  wait. Windows Update had also downloaded KB5143579 with a restart pending and active hours 9-3, so the
+  machine may restart between 03:00 and 09:00. **For unattended runs: pause updates, and benchmark at a
+  budget at least 1.5 GB below the free RAM.**
+- A frequency-ranked draft vocabulary (drafts search only frequent tokens; the verify is exact, so the
+  output is unchanged) could save most of the ~36 ms per pass the drafts spend on the output matrix. A
+  prefix of the token ids is not a frequency rank for this vocabulary: ids below 64k cover 84% of the
+  reference continuations overall but only 10-60% for Chinese, Japanese, Arabic, Russian and German. It
+  needs a real multilingual token count (owner decision: the data source).
+
 ### Notes for later milestones
 - M9 tuner: time `--mtp-max 0,1,2,3` on the machine's disk; on slow SSDs (<= ~1 GB/s) pick 0 or 1
   automatically instead of relying on users passing `--no-mtp` (8G@1GB/s: K=3 is 17% slower than off;
