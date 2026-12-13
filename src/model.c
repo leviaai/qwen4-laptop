@@ -1125,9 +1125,7 @@ static void moe(qw_ctx *c, int il, int T, const float *x, float *o) {
     double t0 = qw_time();
     // decode: ask for all experts of all tokens at once (one I/O per missing blob); prefill streams below
     const int stream = T >= QW_STREAM_MIN_T && qw_experts_direct(c->m->experts);
-    // in an MTP verify (checkpoint open) only token 0 is certain: the drafts' uses count once accepted
-    if (!stream && c->ckpt) qw_experts_request_spec(c->m->experts, il, c->moe_ids, T * U, U);
-    else if (!stream) qw_experts_request(c->m->experts, il, c->moe_ids, T * U);
+    if (!stream) qw_experts_request(c->m->experts, il, c->moe_ids, T * U);
     if (c->prefetch && !stream && il + 1 < h->n_layer) prefetch_next(c, il + 1, T, x);
 
     // shared expert while the routed ones load
@@ -1280,7 +1278,6 @@ static void replay_task(void *ctx, int hv, int thread) {
 void qw_ctx_commit(qw_ctx *c, int n_keep) {
     const qw_hparams *h = &c->m->hp;
     QW_ASSERT(c->ckpt && n_keep >= 0 && n_keep <= c->ckpt_T);
-    if (c->m->experts) qw_experts_commit(c->m->experts, n_keep);
     const int conv_ch = 2 * h->ssm_groups * h->ssm_state + h->ssm_inner, KC = h->ssm_conv, H = h->hc * h->n_embd;
     c->ckpt = 0;
     if (n_keep == c->ckpt_T) {
