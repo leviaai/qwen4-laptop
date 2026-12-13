@@ -1,12 +1,13 @@
 // Expert manager. See experts.h.
 //
 // Direct mode cache policy (spec "Cache policy"):
-//  - every (layer, expert) has a use count; all counts are halved every AGE_TOKENS tokens (ageing).
+//  - every (layer, expert) has a use count; all counts are halved every AGE_TOKENS passes (ageing).
 //  - a miss loads into a free slot, or evicts the cached expert with the lowest count. (The spec's rule
 //    that a cold expert never evicts a frequently used one, i.e. the miss goes to the transient ring
 //    unless its count is higher, froze the cache: replayed on a recorded 1000-token trace it gave 80.6%
 //    hits against 82.6% without it; Belady's optimum is 88.4%. Prefetches still follow that rule.)
-//  - the transient ring holds misses that find every slot pinned, and prefill streaming.
+//  - the transient ring holds misses that find every slot pinned, and prefill streaming. A prefill miss
+//    takes an empty cache slot instead when there is one (a cold start): never an eviction.
 //  - warm start (qw_experts_warm) preloads the last run's hot experts with a count of 0: they are free hits
 //    if the new text uses them, and the first to go if it does not. Restoring the saved counts kept a
 //    previous topic's experts in the cache while the new ones evicted each other: after a chat, the bench
@@ -20,7 +21,10 @@
 #include "experts.h"
 #include "platform.h"
 
-#define AGE_TOKENS 64
+// Counts halve every AGE_TOKENS forward passes (n_layer requests). 64 -> 10 on 13 Dec: replaying recorded
+// request traces of 7 prompts (bench, code, Chinese, Japanese, a 2797-token document, a 900-token story,
+// thinking) at 18-83 slots per layer, any period from 6 to 16 passes read 2-4% less from the SSD than 64.
+#define AGE_TOKENS 10
 #define TRANSIENT_SLOTS 48   // bypass ring: prefill streaming (2 x 24), and misses when every slot is pinned
 #define MAX_JOBS 4096
 #define MAX_CLS 8            // distinct blob sizes (more fall back to the next larger class)
@@ -52,6 +56,7 @@ struct qw_experts {
     slot *slots;
     size_t *slot_off;                  // slot -> offset in mem (4 KB aligned)
     int n_cls, cls_first[MAX_CLS + 1]; // cached slots of class c: [cls_first[c], cls_first[c + 1])
+    int cls_empty[MAX_CLS];            // no empty slot of class c before this one (slots never empty again)
     int layer_cls[QW_MAX_LAYERS];
     int *where;                        // key -> slot or -1
     float *count;                      // key -> use count (aged)
@@ -165,6 +170,7 @@ qw_experts *qw_experts_open(qw_model *m, qw_experts_params p) {
     x->n_cached = 0;
     for (int c = 0; c < x->n_cls; c++) { x->cls_first[c] = x->n_cached; x->n_cached += (int) per_layer * cls_layers[c]; }
     x->cls_first[x->n_cls] = x->n_cached;
+    for (int c = 0; c < x->n_cls; c++) x->cls_empty[c] = x->cls_first[c];
     x->n_slots = x->n_cached + TRANSIENT_SLOTS;
     x->slot_off = malloc(sizeof(size_t) * (size_t) x->n_slots);
     size_t off = 0;
@@ -397,7 +403,12 @@ void qw_experts_request_bypass(qw_experts *x, int layer, const int *ids, int n) 
             bump(x, s);
         } else {
             x->st.misses++;
-            for (int tries = 0; tries <= TRANSIENT_SLOTS; tries++) {
+            // an empty cache slot of the layer's size class takes the miss: never an eviction, so a prompt
+            // only warms a cache that is still empty (a cold start), and generation begins with its experts
+            const int c = x->layer_cls[layer];
+            while (x->cls_empty[c] < x->cls_first[c + 1] && x->slots[x->cls_empty[c]].key >= 0) x->cls_empty[c]++;
+            s = x->cls_empty[c] < x->cls_first[c + 1] ? x->cls_empty[c] : -1;
+            if (s < 0) for (int tries = 0; tries <= TRANSIENT_SLOTS; tries++) {
                 s = x->n_cached + x->transient_next;
                 x->transient_next = (x->transient_next + 1) % TRANSIENT_SLOTS;
                 if (!x->slots[s].pins && x->slots[s].state != S_LOADING) break;

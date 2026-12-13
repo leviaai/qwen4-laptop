@@ -823,6 +823,33 @@ static void remove_tmpdir(void) {
 
 #endif
 
+// prompt streaming on a cold cache: misses take empty cache slots (no eviction) before the ring, so the
+// generation that follows finds the prompt's experts cached
+static void test_experts_admit(void) {
+    section_start = failures;
+    make_expert_model();
+    qw_experts *x = open_experts(8, 0);   // 8 cache slots shared by the 2 layers (one size class)
+    const int a[3] = { 0, 1, 2 };
+    qw_experts_request_bypass(x, 0, a, 3);
+    CHECK(qw_experts_bypass_free(x) == 48, "cold cache: prompt misses went to the ring (%d free)", qw_experts_bypass_free(x));
+    for (int i = 0; i < 3; i++) { CHECK(blob_ok(qw_experts_get(x, 0, a[i]), 0, a[i]), "admitted blob content"); qw_experts_unpin(x, 0, a[i]); }
+    int b[10];
+    for (int i = 0; i < 10; i++) b[i] = i;
+    qw_experts_request_bypass(x, 1, b, 10);   // 5 empty slots left: 5 cached, 5 in the ring
+    CHECK(qw_experts_bypass_free(x) == 43, "full cache: %d ring slots free (want 43)", qw_experts_bypass_free(x));
+    for (int i = 0; i < 10; i++) { CHECK(blob_ok(qw_experts_get(x, 1, b[i]), 1, b[i]), "bypass blob content"); qw_experts_unpin(x, 1, b[i]); }
+    CHECK(qw_experts_bypass_free(x) == 48, "after unpin: %d ring slots free", qw_experts_bypass_free(x));
+    qw_experts_reset_stats(x);
+    qw_experts_request(x, 0, a, 3);   // the prompt's first experts were not evicted by the ring misses
+    for (int i = 0; i < 3; i++) CHECK(blob_ok(qw_experts_get(x, 0, a[i]), 0, a[i]), "blob content");
+    qw_experts_release(x, 0);
+    const qw_experts_stats st = qw_experts_get_stats(x);
+    CHECK(st.hits == 3 && st.misses == 0, "generation after the prompt: hits %llu misses %llu (want 3, 0)",
+          (unsigned long long) st.hits, (unsigned long long) st.misses);
+    qw_experts_close(x);
+    printf("  cold cache: prompt misses fill empty slots, never evict: %s\n", OK());
+}
+
 // the four-sweep DeltaNet step as it was before qw_dn_step fused it per row (reference for memcmp)
 static void dn_step_4sweep(int S, const float *Msrc, float *M, const float *q, const float *k, const float *v,
                            float beta, float decay, float *out) {
@@ -943,6 +970,7 @@ int main(int argc, char **argv) {
     test_json();
     test_experts_lifetime();
     test_experts();
+    test_experts_admit();
     test_dn_step();
     test_matmul_multi();
     test_ngram();
