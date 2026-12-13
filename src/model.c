@@ -460,20 +460,21 @@ typedef struct {
 
 // One token of one head: M = decay*Msrc; delta = (v - M k) beta; M += k delta^T; out = M q / sqrt(S).
 // Same operations as ggml's gated_delta_net (f32 dots, fused multiply-add updates). Msrc may equal M.
-static void dn_step(int S, const float *Msrc, float *M, const float *q, const float *k, const float *v,
-                    float beta, float decay, float *out) {
-    float delta[256];
-    for (int i = 0; i < S * S; i++) M[i] = Msrc[i] * decay;
+// One gated delta rule step for one head: M = decay * Msrc; then per row r, with delta_r = (v_r - M_r.k) * beta,
+// M_r += delta_r * k; out_r = M_r.q / sqrt(S). Each row depends only on itself, so all four steps run on one
+// row while it is in L1: one sweep of the 64 KB state instead of four. Every value is computed by the same
+// operations in the same order as the four-sweep form (tests/test_units.c checks with memcmp).
+void qw_dn_step(int S, const float *Msrc, float *M, const float *q, const float *k, const float *v,
+                float beta, float decay, float *out) {
     const qw_dot_fn dot = qw_k.dot[QW_F32];
-    for (int r = 0; r < S; r++) delta[r] = (v[r] - dot(S, M + (size_t) r * S, k)) * beta;
+    const float scale = 1.0f / sqrtf((float) S);
     for (int r = 0; r < S; r++) {
+        const float *src = Msrc + (size_t) r * S;
         float *row = M + (size_t) r * S;
-        const float d = delta[r];
+        for (int i = 0; i < S; i++) row[i] = src[i] * decay;
+        const float d = (v[r] - dot(S, row, k)) * beta;
         for (int i = 0; i < S; i++) row[i] = fmaf(k[i], d, row[i]);
-    }
-    if (out) {
-        const float scale = 1.0f / sqrtf((float) S);
-        for (int r = 0; r < S; r++) out[r] = dot(S, M + (size_t) r * S, q) * scale;
+        if (out) out[r] = dot(S, row, q) * scale;
     }
 }
 
@@ -488,7 +489,7 @@ static void dn_head_task(void *ctx, int hv, int thread) {
         const float *q = j->qkv + (size_t) t * conv_ch + hk * S;
         const float *k = j->qkv + (size_t) t * conv_ch + NK * S + hk * S;
         const float *v = j->qkv + (size_t) t * conv_ch + 2 * NK * S + hv * S;
-        dn_step(S, (t == 0 ? j->src : j->dst) + hs, j->dst + hs, q, k, v, j->beta[t * j->ld_bg + hv], j->gexp[t * j->ld_bg + hv],
+        qw_dn_step(S, (t == 0 ? j->src : j->dst) + hs, j->dst + hs, q, k, v, j->beta[t * j->ld_bg + hv], j->gexp[t * j->ld_bg + hv],
                 j->out ? j->out + (size_t) t * NV * S + hv * S : NULL);
     }
 }

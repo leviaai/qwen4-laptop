@@ -18,6 +18,7 @@
 #include "../src/decode.h"
 #include "../src/experts.h"
 #include "../src/json.h"
+#include "../src/kernels.h"
 #include "../src/model.h"
 #include "../src/ngram.h"
 #include "../src/platform.h"
@@ -822,6 +823,57 @@ static void remove_tmpdir(void) {
 
 #endif
 
+// the four-sweep DeltaNet step as it was before qw_dn_step fused it per row (reference for memcmp)
+static void dn_step_4sweep(int S, const float *Msrc, float *M, const float *q, const float *k, const float *v,
+                           float beta, float decay, float *out) {
+    float delta[256];
+    for (int i = 0; i < S * S; i++) M[i] = Msrc[i] * decay;
+    const qw_dot_fn dot = qw_k.dot[QW_F32];
+    for (int r = 0; r < S; r++) delta[r] = (v[r] - dot(S, M + (size_t) r * S, k)) * beta;
+    for (int r = 0; r < S; r++) {
+        float *row = M + (size_t) r * S;
+        const float d = delta[r];
+        for (int i = 0; i < S; i++) row[i] = fmaf(k[i], d, row[i]);
+    }
+    if (out) {
+        const float scale = 1.0f / sqrtf((float) S);
+        for (int r = 0; r < S; r++) out[r] = dot(S, M + (size_t) r * S, q) * scale;
+    }
+}
+
+static void test_dn_step(void) {
+    section_start = failures;
+    const int S = 128;
+    const size_t n = (size_t) S * S;
+    float *src = malloc(n * sizeof(float)), *a = malloc(n * sizeof(float)), *b = malloc(n * sizeof(float));
+    float q[128], k[128], v[128], oa[128], ob[128];
+    uint32_t seed = 12345;
+    #define RNDF() ((seed = seed * 1664525u + 1013904223u), ((float) (seed >> 8) / 16777216.0f - 0.5f))
+    for (size_t i = 0; i < n; i++) src[i] = RNDF() * 4.0f;
+    for (int i = 0; i < S; i++) { q[i] = RNDF(); k[i] = RNDF() * 0.2f; v[i] = RNDF() * 3.0f; }
+    qw_kernels saved = qw_k, tables[2];
+    qw_kernels_init_scalar(&tables[0]);
+    const int nt = qw_cpu_has_avx2() ? 2 : 1;
+    if (nt == 2) qw_kernels_init_avx2(&tables[1]);
+    for (int tb = 0; tb < nt; tb++) {
+        qw_k = tables[tb];
+        // separate source, then in place (as for every token after the first), with and without out
+        for (int inplace = 0; inplace < 2; inplace++) {
+            if (inplace) { memcpy(a, src, n * sizeof(float)); memcpy(b, src, n * sizeof(float)); }
+            for (int step = 0; step < 3; step++) {   // three tokens in a row: the state carries
+                dn_step_4sweep(S, inplace || step ? a : src, a, q, k, v, 0.7f + 0.1f * step, 0.95f, step == 1 ? NULL : oa);
+                qw_dn_step(S, inplace || step ? b : src, b, q, k, v, 0.7f + 0.1f * step, 0.95f, step == 1 ? NULL : ob);
+                CHECK(!memcmp(a, b, n * sizeof(float)), "dn_step state differs (%s, in place %d, step %d)", qw_k.name, inplace, step);
+                if (step != 1) CHECK(!memcmp(oa, ob, sizeof oa), "dn_step out differs (%s, in place %d, step %d)", qw_k.name, inplace, step);
+            }
+        }
+    }
+    #undef RNDF
+    qw_k = saved;
+    free(src); free(a); free(b);
+    printf("  DeltaNet step, one sweep per row against four sweeps: bit-identical (scalar%s): %s\n", nt == 2 ? ", avx2" : "", OK());
+}
+
 int main(int argc, char **argv) {
     qw_platform_init();
 #ifdef _WIN32
@@ -836,6 +888,7 @@ int main(int argc, char **argv) {
     test_json();
     test_experts_lifetime();
     test_experts();
+    test_dn_step();
     test_ngram();
     test_tuner();
     test_read_line();
