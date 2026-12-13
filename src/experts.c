@@ -57,6 +57,9 @@ struct qw_experts {
     float *count;                      // key -> use count (aged)
     int transient_next;
     int *pinned[QW_MAX_LAYERS];        // keys pinned per layer
+    // MTP verify: uses by draft tokens, counted only when qw_experts_commit keeps their token
+    int *pend[QW_MAX_LAYERS];          // [n_pend] entry index (token * n_used + k) << 16 | expert id
+    int n_pend[QW_MAX_LAYERS];
     int n_pinned[QW_MAX_LAYERS];
     int pin_cap;                       // entries in each pinned list
     uint64_t uses_since_age;
@@ -183,6 +186,7 @@ qw_experts *qw_experts_open(qw_model *m, qw_experts_params p) {
     // a decode request is at most (QW_STREAM_MIN_T - 1) tokens x n_used experts, each pinned once per use
     x->pin_cap = x->n_expert * 4;
     for (int il = 0; il < x->n_layers; il++) x->pinned[il] = malloc(sizeof(int) * (size_t) x->pin_cap);
+    for (int il = 0; il < x->n_layers; il++) x->pend[il] = malloc(sizeof(int) * (size_t) x->pin_cap);
     x->mu = qw_mutex_new();
     x->cv_job = qw_cond_new();
     x->cv_done = qw_cond_new();
@@ -205,7 +209,7 @@ void qw_experts_close(qw_experts *x) {
         qw_file_close(x->f);
         qw_free(x->mem);
         free(x->slots); free(x->slot_off); free(x->where); free(x->count); free(x->io);
-        for (int il = 0; il < x->n_layers; il++) free(x->pinned[il]);
+        for (int il = 0; il < x->n_layers; il++) { free(x->pinned[il]); free(x->pend[il]); }
         qw_mutex_free(x->mu);
         qw_cond_free(x->cv_job);
         qw_cond_free(x->cv_done);
@@ -282,12 +286,17 @@ static void age_counts(qw_experts *x) {
     for (int k = 0; k < nkeys; k++) x->count[k] *= 0.5f;
 }
 
-void qw_experts_request(qw_experts *x, int layer, const int *ids, int n) {
+// n_counted: the first entries raise their expert's use count now; the rest (MTP draft tokens) wait for
+// qw_experts_commit
+static void request(qw_experts *x, int layer, const int *ids, int n, int n_counted) {
     if (x->map) return;
+    if (n > x->pin_cap) QW_DIE("expert request too large for layer %d (%d entries)", layer, n);
     qw_mutex_lock(x->mu);
+    x->n_pend[layer] = 0;
     for (int i = 0; i < n; i++) {
         const int key = key_of(x, layer, ids[i]);
-        x->count[key] += 1.0f;
+        if (i < n_counted) x->count[key] += 1.0f;
+        else x->pend[layer][x->n_pend[layer]++] = i << 16 | ids[i];
         int s = x->where[key];
         // an MTP verify asks for T tokens x U experts at once, and tokens often share experts: hits and
         // misses count each expert once per request, decided by its first use (a repeat finds the slot
@@ -313,6 +322,32 @@ void qw_experts_request(qw_experts *x, int layer, const int *ids, int n) {
         x->uses_since_age = 0;
     }
     qw_mutex_unlock(x->mu);
+}
+
+void qw_experts_request(qw_experts *x, int layer, const int *ids, int n) { request(x, layer, ids, n, n); }
+
+void qw_experts_request_spec(qw_experts *x, int layer, const int *ids, int n, int n_counted) {
+    request(x, layer, ids, n, QW_MIN(n, n_counted));
+}
+
+void qw_experts_commit(qw_experts *x, int n_tokens) {
+    if (x->map) return;
+    const int lim = n_tokens * x->m->hp.n_expert_used;   // entries of the kept tokens
+    qw_mutex_lock(x->mu);
+    for (int il = 0; il < x->n_layers; il++) {
+        for (int i = 0; i < x->n_pend[il]; i++)
+            if ((x->pend[il][i] >> 16) < lim) x->count[key_of(x, il, x->pend[il][i] & 0xffff)] += 1.0f;
+        x->n_pend[il] = 0;
+    }
+    qw_mutex_unlock(x->mu);
+}
+
+float qw_experts_count(qw_experts *x, int layer, int id) {
+    if (x->map) return 0;
+    qw_mutex_lock(x->mu);
+    const float c = x->count[key_of(x, layer, id)];
+    qw_mutex_unlock(x->mu);
+    return c;
 }
 
 void qw_experts_prefetch(qw_experts *x, int layer, const int *ids, int n) {

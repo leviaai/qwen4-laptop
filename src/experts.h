@@ -30,6 +30,14 @@ void qw_experts_close(qw_experts *x);
 
 // Start loading the given experts of a layer (those not cached). Non-blocking.
 void qw_experts_request(qw_experts *x, int layer, const int *ids, int n);
+// The same for an MTP verify pass: only the first n_counted entries (the certain token) raise their
+// experts' use counts now. The draft tokens' uses count at qw_experts_commit, and only for drafts that
+// were accepted: a rejected draft's experts are read (the verify needs them) but stay cold, so they are
+// the first to be evicted instead of pushing out experts the text really uses.
+void qw_experts_request_spec(qw_experts *x, int layer, const int *ids, int n, int n_counted);
+// After a verify pass: count the held uses of tokens 0..n_tokens-1 (entries token * n_used + k); drop the rest.
+void qw_experts_commit(qw_experts *x, int n_tokens);
+float qw_experts_count(qw_experts *x, int layer, int id);   // a use count (tests)
 // Hint: these will probably be needed soon (lower priority than requests; may be dropped).
 void qw_experts_prefetch(qw_experts *x, int layer, const int *ids, int n);
 // Pointer to an expert blob; blocks until it is in RAM. The blob stays valid until

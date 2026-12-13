@@ -823,6 +823,38 @@ static void remove_tmpdir(void) {
 
 #endif
 
+// MTP verify requests: the certain token's experts count at once; a draft token's only when commit keeps it
+static void test_experts_spec(void) {
+    section_start = failures;
+    make_expert_model();
+    xm.hp.n_expert_used = 2;   // entries per token in the request below
+    qw_experts *x = open_experts(8, 0);
+    // three tokens of two experts: token 0 {1, 2} (certain), draft 1 {3, 1}, draft 2 {4, 5}
+    const int ids[6] = { 1, 2, 3, 1, 4, 5 };
+    qw_experts_request_spec(x, 0, ids, 6, 2);
+    for (int i = 0; i < 6; i++) CHECK(blob_ok(qw_experts_get(x, 0, ids[i]), 0, ids[i]), "spec blob content");
+    qw_experts_release(x, 0);
+    CHECK(qw_experts_count(x, 0, 1) == 1 && qw_experts_count(x, 0, 2) == 1 && qw_experts_count(x, 0, 3) == 0,
+          "before commit: counts %g %g %g (want 1 1 0)", qw_experts_count(x, 0, 1), qw_experts_count(x, 0, 2), qw_experts_count(x, 0, 3));
+    qw_experts_commit(x, 2);   // token 0 and draft 1 kept, draft 2 rejected
+    CHECK(qw_experts_count(x, 0, 1) == 2 && qw_experts_count(x, 0, 3) == 1, "after commit: expert 1 %g, 3 %g (want 2, 1)",
+          qw_experts_count(x, 0, 1), qw_experts_count(x, 0, 3));
+    CHECK(qw_experts_count(x, 0, 4) == 0 && qw_experts_count(x, 0, 5) == 0, "rejected draft counted: %g %g",
+          qw_experts_count(x, 0, 4), qw_experts_count(x, 0, 5));
+    qw_experts_commit(x, 3);   // nothing held any more: a second commit adds nothing
+    CHECK(qw_experts_count(x, 0, 4) == 0 && qw_experts_count(x, 0, 1) == 2, "second commit changed counts");
+    // a plain request after a verify does not commit the old drafts
+    qw_experts_request_spec(x, 0, ids, 6, 2);
+    qw_experts_release(x, 0);
+    qw_experts_request(x, 0, ids, 2);
+    qw_experts_release(x, 0);
+    qw_experts_commit(x, 3);
+    CHECK(qw_experts_count(x, 0, 4) == 0, "a later request must drop the held draft uses (count %g)", qw_experts_count(x, 0, 4));
+    qw_experts_close(x);
+    xm.hp.n_expert_used = 0;
+    printf("  MTP verify: drafts' experts count only when accepted: %s\n", OK());
+}
+
 // the four-sweep DeltaNet step as it was before qw_dn_step fused it per row (reference for memcmp)
 static void dn_step_4sweep(int S, const float *Msrc, float *M, const float *q, const float *k, const float *v,
                            float beta, float decay, float *out) {
@@ -943,6 +975,7 @@ int main(int argc, char **argv) {
     test_json();
     test_experts_lifetime();
     test_experts();
+    test_experts_spec();
     test_dn_step();
     test_matmul_multi();
     test_ngram();
